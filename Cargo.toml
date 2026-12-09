@@ -1,0 +1,16 @@
+[package]
+name = "altify-map"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Altify M.A.P (Multi-layer Atlas & Pathfinder): the F2 map with 3D map mode, a plugin for worldsmith-expanded"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[profile.release]
+panic = "unwind"

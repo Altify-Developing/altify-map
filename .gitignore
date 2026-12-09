@@ -1,0 +1,8 @@
+/target
+*.dll
+*.pdb
+# game-derived data never goes in this repository
+locations.json
+scatter.json
+altmap-base.bin
+base.png

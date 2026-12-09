@@ -1,0 +1,24 @@
+{
+  "_comment": "Copy to rules.json and fill in from your own research. Patterns are Python regular expressions over script names; nothing here comes from the game.",
+  "kinds": {
+    "EXAMPLE_NATIVE_THAT_PLACES_A_PICKUP": ["pickup", "high"],
+    "EXAMPLE_NATIVE_THAT_SETS_A_WAYPOINT": ["waypoint", "high"],
+    "EXAMPLE_NATIVE_THAT_CHECKS_A_LOCATE": ["objective / locate", "medium"]
+  },
+  "blip_native_contains": ["EXAMPLE_BLIP"],
+  "gate_native_contains": ["EXAMPLE_STAT"],
+  "secret_string_pattern": "\"example_secret[a-z0-9]*_",
+  "skip_scripts": ["example_system_script"],
+  "categories": [
+    ["example_collectible", "collectibles"],
+    ["example_shop", "shops"],
+    ["example_safehouse", "safehouses"],
+    ["example_race|example_hunt", "activities"]
+  ],
+  "prefix_categories": {"example_hideout": "hideouts"},
+  "default_category": "missions",
+  "standard": [
+    {"name": "Airport", "landmark": "Airport"},
+    {"name": "Docks", "script": "example_docks_script"}
+  ]
+}
