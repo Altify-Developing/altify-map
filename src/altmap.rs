@@ -1336,8 +1336,8 @@ fn fuzzy_dist(q: &[char], t: &[char]) -> usize {
 
 /// How well a typed query matches a pin, lower is better, None no match: 0 the name exactly,
 /// 1 the name starts with it, 2 a word of the name starts with it, 3 the name holds it, 4 the
-/// layer starts with it, 5 the layer or the trainer command holds it, 6 a near miss (a letter or
-/// two wrong, missing or extra) in the name or the command.
+/// layer starts with it, 5 the layer or the trainer command holds it, 6 to 8 a near miss (one to
+/// three letters wrong, missing or extra) in the name or the command.
 fn rank(q: &str, name: &str, cat: &str, cmd: &str) -> Option<u8> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
@@ -1371,7 +1371,9 @@ fn rank(q: &str, name: &str, cat: &str, cmd: &str) -> Option<u8> {
         _ => 3,
     };
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<Vec<char>>();
-    (fuzzy_dist(&qc, &squash(&n)) <= allowed || fuzzy_dist(&qc, &squash(&m)) <= allowed).then_some(6)
+    // the fewer letters off, the better: "carcrsh" is one from "car crash", two from "car showroom"
+    let off = fuzzy_dist(&qc, &squash(&n)).min(fuzzy_dist(&qc, &squash(&m)));
+    (off <= allowed).then(|| 5 + off.max(1) as u8)
 }
 
 /// The pins the query finds, best first (then by name), at most MAX_HITS.
@@ -2752,6 +2754,8 @@ mod tests {
         assert_eq!(rank("crsh", "Car crash", "events", ""), Some(6), "a letter missing");
         assert_eq!(rank("strip clob", "Strip club: cage", "scene spots", ""), Some(6));
         assert_eq!(rank("airportheist", "Airport heist finale", "missions", ""), Some(6), "spaces do not matter to a near miss");
+        assert_eq!(rank("carcrsh", "Car crash: start 1", "events", ""), Some(6));
+        assert_eq!(rank("carcrsh", "Car showroom", "landmarks", ""), Some(7), "two letters off ranks after one");
         assert_eq!(rank("xyz", "Car crash", "events", ""), None);
         assert_eq!(rank("cr", "Abc", "x", ""), None, "two letters are never fuzzy");
         assert_eq!(rank("   ", "Car crash", "events", ""), None);
