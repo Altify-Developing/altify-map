@@ -32,6 +32,14 @@ with layers, search, pins, measuring and teleports, in two views:
 
 - `/map` (chat) or `map` (devcmd): open or close the map.
 - `/map reload`: read `locations.json` and `altmap-base.bin` again (after you rebuilt them).
+- `/map find <text>`: the pins the search finds, best first (8 shown), with their id, layer,
+  distance and trainer command.
+- `/map nearest <layer>`: the nearest pin of a layer to you (and selects it).
+- `/map go <id|name> [vehicle|sky|inside]`: teleport to a pin, as T, V, H and I do on the map.
+- `/map run <id|name>`: run the pin's trainer command, as X does.
+- `/map layers`, `/map layer <name> on|off`: the layers with their counts, and showing or hiding one.
+- `/map hold time|game|off`, `/map view 3d|flat`: how the map holds the game, and its view (as O
+  and G do; the view only while the map is closed).
 - `/mapkey`: show the key. `/mapkey next` (or any word but `off` and `show`): the next F key that
   the worldsmith menu and other plugins do not use. `/mapkey off`: no key.
 
