@@ -69,6 +69,14 @@ pub fn open_key() -> u16 {
     active_key().unwrap_or(0)
 }
 
+/// `active_key` as the worker saw it before taking the map's state: the key handlers below run
+/// with the state locked and must not call into the host from there.
+static ACTIVE: AtomicU16 = AtomicU16::new(0);
+
+fn active_now() -> Option<u16> {
+    Some(ACTIVE.load(Ordering::Relaxed)).filter(|&k| k != 0)
+}
+
 /// The key in use: none when off or when a menu key took it.
 fn active_key() -> Option<u16> {
     let k = KEY.load(Ordering::Relaxed);
@@ -665,6 +673,7 @@ pub fn tick(g: &Game) {
         return;
     }
     let d = data();
+    ACTIVE.store(open_key(), Ordering::Relaxed);
     let mut jobs: Vec<Job> = Vec::new();
     {
         let mut s = st();
@@ -675,7 +684,7 @@ pub fn tick(g: &Game) {
                 view3d::clear_held();
                 continue;
             }
-            let j = if view3d::VIEW3D.load(Ordering::Relaxed) && matches!(s.mode, Mode::Map | Mode::Card) && Some(vk) != active_key() {
+            let j = if view3d::VIEW3D.load(Ordering::Relaxed) && matches!(s.mode, Mode::Map | Mode::Card) && Some(vk) != active_now() {
                 key3d(&d, &mut s, vk, shift)
             } else {
                 key(&d, &mut s, vk, shift)
@@ -755,10 +764,13 @@ fn run_job(g: &Game, j: Job) -> String {
     match j {
         Job::Pin3D(c) => {
             let (p, hit) = view3d::look_at(c);
-            let mut s = st();
-            let name = format!("Pin {}", s.pins.len() + 1);
-            s.pins.push((p, name.clone()));
-            save_pins(&s);
+            let name = {
+                let mut s = st();
+                let name = format!("Pin {}", s.pins.len() + 1);
+                s.pins.push((p, name.clone()));
+                save_pins(&s);
+                name
+            };
             if hit { format!("{} {name}", tr("dropped")) } else { format!("{} {name} ({})", tr("dropped"), tr("no ground in view: 300 m ahead")) }
         }
         Job::Measure3D(c) => {
@@ -787,11 +799,14 @@ fn run_job(g: &Game, j: Job) -> String {
             format!("{r}; {}", crate::tpx::sky(g, crate::vehx::my_vehicle(g).is_some()))
         }
         Job::DropPin(xy) => {
-            let z = crate::spawn::ground_z(g, xy[0], xy[1], 1000.0).or_else(|| st().player.map(|p| p.0[2])).unwrap_or(0.0);
-            let mut s = st();
-            let name = format!("Pin {}", s.pins.len() + 1);
-            s.pins.push(([xy[0], xy[1], z], name.clone()));
-            save_pins(&s);
+            let z = crate::spawn::ground_z(g, xy[0], xy[1], 1000.0).filter(|z| z.is_finite()).or_else(|| st().player.map(|p| p.0[2])).unwrap_or(0.0);
+            let name = {
+                let mut s = st();
+                let name = format!("Pin {}", s.pins.len() + 1);
+                s.pins.push(([xy[0], xy[1], z], name.clone()));
+                save_pins(&s);
+                name
+            };
             format!("{} {name}", tr("dropped"))
         }
     }
@@ -869,7 +884,7 @@ const MAX_ZOOM: i32 = 16;
 
 fn key(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
     let esc = vk == 0x1b;
-    if Some(vk) == active_key() && s.mode != Mode::Search {
+    if Some(vk) == active_now() && s.mode != Mode::Search {
         OPEN.store(false, Ordering::Relaxed);
         return None;
     }

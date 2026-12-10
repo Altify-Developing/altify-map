@@ -487,6 +487,12 @@ pub fn read_capped(path: &std::path::Path, max: u64) -> Result<Option<String>, S
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// Tests: a folder for small files, in the build's target folder when cargo says where that is.
+#[cfg(test)]
+pub fn scratch_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("test-scratch")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,7 +646,7 @@ mod tests {
 
     #[test]
     fn capped_reads() {
-        let dir = std::env::temp_dir().join(format!("ws_api_capped_{}", std::process::id()));
+        let dir = scratch_dir().join(format!("ws_api_capped_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("a.txt");
         assert_eq!(read_capped(&p, 10), Ok(None));
