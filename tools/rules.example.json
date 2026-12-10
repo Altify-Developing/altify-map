@@ -20,5 +20,9 @@
   "standard": [
     {"name": "Airport", "landmark": "Airport"},
     {"name": "Docks", "script": "example_docks_script"}
+  ],
+  "names": {"exampleprogramname": "Example program name"},
+  "interiors": [
+    {"name": "Example interior", "at": [100.0, 200.0, 10.5], "entry": [110.0, 190.0, 10.0]}
   ]
 }

@@ -6,3 +6,5 @@ locations.json
 scatter.json
 altmap-base.bin
 base.png
+__pycache__/
+.pytest_cache/
