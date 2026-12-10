@@ -536,6 +536,16 @@ static ST: Mutex<St> = Mutex::new(St {
     last_cat: None,
 });
 
+#[cfg(test)]
+impl St {
+    fn empty() -> St {
+        St {
+            loaded: true, mode: Mode::Map, center: [0.0; 2], zoom: 0, follow: false, sel: None, tab: 0, hidden: BTreeSet::new(), layer_row: 0,
+            query: String::new(), results: Vec::new(), res_row: 0, done: BTreeSet::new(), pins: Vec::new(), measure: None, measure3: Vec::new(), player: None, toast: None, legend: false, edit: String::new(), last_cat: None,
+        }
+    }
+}
+
 fn st() -> std::sync::MutexGuard<'static, St> {
     ST.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -1865,6 +1875,11 @@ pub fn render(client_w: i32, client_h: i32) -> Option<(i32, i32, Arc<Vec<u32>>)>
 fn paint(w: i32, h: i32) -> Vec<u32> {
     let d = data();
     let s = st();
+    paint_flat(&d, &s, w, h)
+}
+
+/// The flat map for given data and state (the benchmark paints without the game).
+fn paint_flat(d: &Arc<Data>, s: &St, w: i32, h: i32) -> Vec<u32> {
     let k = (h as f32 / 970.0).clamp(0.6, 2.5);
     let sz = |v: f32| (v * k) as i32;
     let mut cv = Canvas { w, h, px: vec![BG; (w * h) as usize] };
@@ -2145,7 +2160,6 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
     if d.locs.is_empty() {
         text(mx + sz(20.0), my + sz(60.0), mw - sz(40.0), sz(30.0), tr("No locations.json beside the log: build it with map_locations.py"), 0xffff_8a2b, 16.0, true, false);
     }
-    drop(s);
     draw_texts(&mut cv, &texts);
     cv.px
 }
@@ -2218,11 +2232,29 @@ mod tests {
     }
 
     fn st_empty() -> St {
-        St {
-            loaded: true, mode: Mode::Map, center: [0.0; 2], zoom: 0, follow: false, sel: None, tab: 0, hidden: BTreeSet::new(), layer_row: 0,
-            query: String::new(), results: Vec::new(), res_row: 0, done: BTreeSet::new(), pins: Vec::new(), measure: None, measure3: Vec::new(), player: None, toast: None, legend: false, edit: String::new(), last_cat: None,
-        }
+        St::empty()
     }
+
+    #[test]
+    fn flat_map_paints_5000_markers_within_budget() {
+        let _b = view3d::tests::BENCH.lock().unwrap_or_else(|p| p.into_inner());
+        let d = Arc::new(data_of(view3d::tests::markers(5000, 6000.0), None));
+        let mut s = st_empty();
+        s.zoom = 6;
+        s.player = Some(([0.0, 0.0, 10.0], 45.0));
+        s.sel = Some(17);
+        s.legend = true;
+        let (w, h) = (1728, 972);
+        let ms = view3d::tests::median_ms(|| {
+            let px = paint_flat(&d, &s, w, h);
+            assert_eq!(px.len(), (w * h) as usize);
+        });
+        println!("flat map, 5000 markers, {w}x{h}: {ms:.1} ms (budget {FLAT_BUDGET_MS} ms)");
+        assert!(ms < FLAT_BUDGET_MS, "flat paint took {ms:.1} ms");
+    }
+
+    /// The flat map is painted only when something changed (a key, the player moved).
+    const FLAT_BUDGET_MS: f64 = 25.0;
 
     #[test]
     fn bad_locations_files_do_not_panic() {

@@ -43,6 +43,34 @@ pub fn over_px(d: u32, c: u32, a: f32) -> u32 {
     ((da.round() as u32).min(255)) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
 }
 
+/// `over_px` with an 8-bit alpha, in integers: for the large fills (panels, the banner, sprites),
+/// where the float version cost several milliseconds a picture.
+#[inline]
+pub fn over_u8(d: u32, c: u32, a: u32) -> u32 {
+    if a == 0 {
+        return d;
+    }
+    if a >= 255 {
+        return c | 0xff00_0000;
+    }
+    let k = 255 - a;
+    let ch = |sh: u32| (((c >> sh) & 0xff) * a + ((d >> sh) & 0xff) * k + 127) / 255;
+    let da = ((d >> 24) * k + 255 * a + 127) / 255;
+    da << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// A premultiplied pixel `s` at opacity `a` (0..255) over the premultiplied pixel `d`.
+#[inline]
+pub fn blend_pre(d: u32, s: u32, a: u32) -> u32 {
+    let sa = ((s >> 24) * a + 127) / 255;
+    if sa == 0 {
+        return d;
+    }
+    let k = 255 - sa;
+    let ch = |sh: u32| ((((s >> sh) & 0xff) * a + 127) / 255 + (((d >> sh) & 0xff) * k + 127) / 255).min(255);
+    ch(24) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
 /// Mix two colours (t = 0 gives a, 1 gives b), opaque.
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
@@ -65,31 +93,40 @@ impl Buf<'_> {
     }
     /// A rectangle; the colour's own alpha byte is its opacity.
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
-        let a = (c >> 24) as f32 / 255.0;
+        let a = c >> 24;
+        let (x0, x1) = (x.max(0), (x + w).min(self.w));
+        if x0 >= x1 {
+            return;
+        }
         for yy in y.max(0)..(y + h).min(self.h) {
-            for xx in x.max(0)..(x + w).min(self.w) {
-                let i = (yy * self.w + xx) as usize;
-                self.px[i] = if a >= 0.999 { c } else { over_px(self.px[i], c, a) };
+            let row = &mut self.px[(yy * self.w + x0) as usize..(yy * self.w + x1) as usize];
+            if a >= 255 {
+                row.fill(c);
+            } else {
+                for p in row {
+                    *p = over_u8(*p, c, a);
+                }
             }
         }
     }
     /// The banner band: teal to violet, dark, with a bright accent line under it.
     pub fn banner(&mut self, x: i32, y: i32, w: i32, h: i32, alpha: f32) {
         let line = (h / 16).max(2);
+        let (x0, x1) = (x.max(0), (x + w).min(self.w));
+        // the gradient across, worked out once
+        let grad: Vec<u32> = (x0..x1).map(|xx| mix(TEAL, VIOLET, (xx - x) as f32 / w.max(1) as f32)).collect();
+        let a8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u32;
         for yy in y.max(0)..(y + h - line).min(self.h) {
-            let v = 0.20 + 0.10 * (1.0 - (yy - y) as f32 / h as f32);
-            for xx in x.max(0)..(x + w).min(self.w) {
-                let t = (xx - x) as f32 / w.max(1) as f32;
-                let c = mix(INK, mix(TEAL, VIOLET, t), v);
+            let v = a8(0.20 + 0.10 * (1.0 - (yy - y) as f32 / h as f32));
+            for (n, xx) in (x0..x1).enumerate() {
                 let i = (yy * self.w + xx) as usize;
-                self.px[i] = over_px(self.px[i], c, alpha);
+                self.px[i] = over_u8(self.px[i], over_u8(INK, grad[n], v), a8(alpha));
             }
         }
         for yy in (y + h - line).max(0)..(y + h).min(self.h) {
-            for xx in x.max(0)..(x + w).min(self.w) {
-                let t = (xx - x) as f32 / w.max(1) as f32;
+            for (n, xx) in (x0..x1).enumerate() {
                 let i = (yy * self.w + xx) as usize;
-                self.px[i] = over_px(self.px[i], mix(TEAL, VIOLET, t), alpha.max(0.9));
+                self.px[i] = over_u8(self.px[i], grad[n], a8(alpha.max(0.9)));
             }
         }
     }
@@ -162,6 +199,30 @@ mod tests {
         assert_eq!(half & 0xff, 128, "colour scaled by alpha on a clear pixel");
         assert_eq!(over_px(0xff00_0000, 0xff00_00ff, 0.5) >> 24, 255, "opaque stays opaque");
         assert_eq!(mix(0xff00_0000, 0xffff_ffff, 1.0), 0xffff_ffff);
+    }
+
+    #[test]
+    fn integer_blends_match_the_float_ones() {
+        let near = |a: u32, b: u32| (0..4).all(|k| (((a >> (k * 8)) & 0xff) as i32 - ((b >> (k * 8)) & 0xff) as i32).abs() <= 1);
+        for d in [0u32, 0xff00_0000, 0xff12_3456, 0x8040_2010, 0xffff_ffff] {
+            for c in [0xff00_0000u32, 0xffff_ffff, 0xff2e_e6c8, 0xd810_1828] {
+                for a in [0u32, 1, 64, 128, 200, 254, 255] {
+                    let f = over_px(d, c, a as f32 / 255.0);
+                    let i = over_u8(d, c, a);
+                    assert!(near(f, i), "{d:08x} {c:08x} {a}: {f:08x} {i:08x}");
+                }
+            }
+        }
+        // a premultiplied sprite pixel: opaque at full opacity replaces, clear leaves alone
+        assert_eq!(blend_pre(0xff12_3456, 0xffab_cdef, 255), 0xffab_cdef);
+        assert_eq!(blend_pre(0xff12_3456, 0, 255), 0xff12_3456);
+        assert!(near(blend_pre(0, 0x8080_8080, 255), 0x8080_8080));
+        assert!(near(blend_pre(0xff00_0000, 0xffff_ffff, 128), 0xff80_8080));
+        // the rectangle fill
+        let mut px = vec![0xff00_0000u32; 16];
+        Buf { px: &mut px, w: 4, h: 4 }.rect(1, 1, 10, 2, 0x80ff_ffff);
+        assert_eq!(px[0], 0xff00_0000);
+        assert!(near(px[5], 0xff80_8080) && near(px[15], 0xff00_0000) && near(px[11], 0xff80_8080));
     }
 
     #[test]

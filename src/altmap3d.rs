@@ -174,18 +174,173 @@ pub(super) fn basis(c: &Cam, flip: bool) -> ([f32; 3], [f32; 3], [f32; 3]) {
     (f, rr, uu)
 }
 
+/// The near plane: nothing closer to the lens than this (metres) is drawn.
+pub(super) const NEAR: f32 = 0.3;
+
 /// A world point on screen: (x, y) in 0..1 from the top left, and its depth in metres; None
-/// behind the camera.
+/// behind the camera or nearer than NEAR.
 pub(super) fn project(c: &Cam, flip: bool, fov_h: bool, aspect: f32, p: [f32; 3]) -> Option<[f32; 3]> {
     let (f, r, u) = basis(c, flip);
     let d = [p[0] - c.pos[0], p[1] - c.pos[1], p[2] - c.pos[2]];
     let z = dot(d, f);
-    if z < 0.3 {
+    if !(z >= NEAR) {
         return None;
     }
     let t = (c.fov.to_radians() / 2.0).tan();
     let (tx, ty) = if fov_h { (t, t / aspect) } else { (t * aspect, t) };
     Some([0.5 + dot(d, r) / (z * tx) * 0.5, 0.5 - dot(d, u) / (z * ty) * 0.5, z])
+}
+
+/// A world segment on screen, cut at the near plane: a line from a point ahead of the camera to
+/// one behind it ends where it crosses NEAR instead of flipping across the screen. None when the
+/// whole segment is behind.
+pub(super) fn project_segment(c: &Cam, flip: bool, fov_h: bool, aspect: f32, a: [f32; 3], b: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let (f, ..) = basis(c, flip);
+    let depth = |p: [f32; 3]| dot([p[0] - c.pos[0], p[1] - c.pos[1], p[2] - c.pos[2]], f);
+    let (za, zb) = (depth(a), depth(b));
+    let cut = NEAR + 1e-3;
+    if !(za >= cut || zb >= cut) {
+        return None;
+    }
+    let at = |from: [f32; 3], to: [f32; 3], zf: f32, zt: f32| {
+        let t = (cut - zf) / (zt - zf);
+        [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t]
+    };
+    let a2 = if za >= cut { a } else { at(a, b, za, zb) };
+    let b2 = if zb >= cut { b } else { at(b, a, zb, za) };
+    Some((project(c, flip, fov_h, aspect, a2)?, project(c, flip, fov_h, aspect, b2)?))
+}
+
+/// How much of a pin is drawn at a depth: its icon and label, its icon, a dot, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub(super) enum Lod {
+    Full,
+    Icon,
+    Dot,
+    Cull,
+}
+
+/// Up to this deep a pin stands alone with its icon and may have a label.
+pub(super) const LOD_FULL: f32 = 450.0;
+/// Up to this deep pins are icons (grouped when they crowd); beyond, dots (grouped too).
+pub(super) const LOD_ICON: f32 = 2500.0;
+/// Beyond this nothing is drawn.
+pub(super) const LOD_DOT: f32 = 9000.0;
+/// Labels only this near.
+pub(super) const LABEL_DEPTH: f32 = 1200.0;
+/// Single icons drawn at most in one picture (the nearest); the rest are dots.
+pub(super) const MAX_ICONS: usize = 600;
+/// Labels at most in one picture.
+pub(super) const MAX_LABELS: usize = 28;
+
+pub(super) fn lod(depth: f32) -> Lod {
+    match depth {
+        d if !(d >= NEAR) => Lod::Cull,
+        d if d < LOD_FULL => Lod::Full,
+        d if d < LOD_ICON => Lod::Icon,
+        d if d < LOD_DOT => Lod::Dot,
+        _ => Lod::Cull,
+    }
+}
+
+/// A pin on screen: its index, pixel position and depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Mk {
+    pub i: usize,
+    pub q: [f32; 2],
+    pub depth: f32,
+}
+
+/// What the 3D picture draws of its pins, each list far to near (nearer drawn over farther).
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Plan {
+    /// Pins drawn with their icon (indices into the input).
+    pub singles: Vec<usize>,
+    /// Pins drawn as a dot.
+    pub dots: Vec<usize>,
+    /// Groups of crowded pins: their members (the nearest first).
+    pub groups: Vec<Vec<usize>>,
+    /// Singles that get a label, the most important first.
+    pub labels: Vec<usize>,
+}
+
+/// Far to near, ties by index: the order pins are painted in.
+pub(super) fn depth_order(mk: &[Mk]) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..mk.len()).collect();
+    v.sort_by(|&a, &b| mk[b].depth.total_cmp(&mk[a].depth).then(mk[a].i.cmp(&mk[b].i)));
+    v
+}
+
+/// The labels that fit: candidates in priority order, each a box [x0, y0, x1, y1]; a box that
+/// would overlap one already taken, or that lies wholly off the screen, is skipped.
+pub(super) fn declutter(boxes: &[[i32; 4]], w: i32, h: i32, max: usize) -> Vec<usize> {
+    let mut taken: Vec<[i32; 4]> = Vec::new();
+    let mut out = Vec::new();
+    for (n, r) in boxes.iter().enumerate() {
+        if out.len() >= max {
+            break;
+        }
+        let on_screen = r[2] > 0 && r[3] > 0 && r[0] < w && r[1] < h;
+        if !on_screen || taken.iter().any(|o| r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3]) {
+            continue;
+        }
+        taken.push(*r);
+        out.push(n);
+    }
+    out
+}
+
+/// Level of detail for the pins on screen. Near pins and the selected one stand alone; farther
+/// ones that crowd a `cell` px square (three or more) are one group; lone far pins are icons up to
+/// LOD_ICON and dots beyond; at most MAX_ICONS icons (the nearest), the rest dots. Labels go to
+/// the selected pin, then the nearest singles within LABEL_DEPTH, as many as fit without overlap.
+pub(super) fn plan(mk: &[Mk], sel: Option<usize>, cell: f32, label_box: impl Fn(&Mk) -> [i32; 4], w: i32, h: i32) -> Plan {
+    let order = depth_order(mk);
+    let (mut alone, mut crowd): (Vec<usize>, Vec<usize>) = order.iter().partition(|&&n| lod(mk[n].depth) == Lod::Full || Some(mk[n].i) == sel);
+    alone.retain(|&n| lod(mk[n].depth) != Lod::Cull || Some(mk[n].i) == sel);
+    crowd.retain(|&n| lod(mk[n].depth) != Lod::Cull);
+    let mut p = Plan::default();
+    let pts: Vec<[f32; 2]> = crowd.iter().map(|&n| mk[n].q).collect();
+    let mut lone: Vec<usize> = Vec::new();
+    for g in cluster(&pts, cell) {
+        if g.len() < 3 {
+            lone.extend(g.iter().map(|&j| crowd[j]));
+        } else {
+            let mut m: Vec<usize> = g.iter().map(|&j| crowd[j]).collect();
+            m.sort_by(|&a, &b| mk[a].depth.total_cmp(&mk[b].depth));
+            p.groups.push(m);
+        }
+    }
+    // far to near again (clustering kept the order within each cell only)
+    lone.sort_by(|&a, &b| mk[b].depth.total_cmp(&mk[a].depth).then(mk[a].i.cmp(&mk[b].i)));
+    let mut icons: Vec<usize> = alone;
+    for n in lone {
+        if lod(mk[n].depth) == Lod::Icon { icons.push(n) } else { p.dots.push(n) }
+    }
+    icons.sort_by(|&a, &b| mk[b].depth.total_cmp(&mk[a].depth).then(mk[a].i.cmp(&mk[b].i)));
+    if icons.len() > MAX_ICONS {
+        // the farthest go to dots; the selected pin always keeps its icon
+        let mut cut = icons.len() - MAX_ICONS;
+        let mut keep = Vec::with_capacity(MAX_ICONS + 1);
+        for n in icons {
+            if cut > 0 && Some(mk[n].i) != sel {
+                p.dots.push(n);
+                cut -= 1;
+            } else {
+                keep.push(n);
+            }
+        }
+        icons = keep;
+    }
+    p.dots.sort_by(|&a, &b| mk[b].depth.total_cmp(&mk[a].depth).then(mk[a].i.cmp(&mk[b].i)));
+    let mut cand: Vec<usize> = icons.iter().copied().filter(|&n| Some(mk[n].i) == sel).collect();
+    let mut by_near: Vec<usize> = icons.iter().copied().filter(|&n| Some(mk[n].i) != sel && mk[n].depth < LABEL_DEPTH).collect();
+    by_near.sort_by(|&a, &b| mk[a].depth.total_cmp(&mk[b].depth).then(mk[a].i.cmp(&mk[b].i)));
+    cand.extend(by_near);
+    let boxes: Vec<[i32; 4]> = cand.iter().map(|&n| label_box(&mk[n])).collect();
+    p.labels = declutter(&boxes, w, h, MAX_LABELS).into_iter().map(|k| cand[k]).collect();
+    p.singles = icons;
+    p
 }
 
 /// `project` with the checked yaw direction and field of view, for a 16:9 screen.
@@ -826,22 +981,75 @@ fn icon(col: u32, kind: u8, r: i32, done: bool) -> Arc<(i32, Vec<u32>)> {
     out
 }
 
+/// Group rings, kept: (colour, radius px, thickness in tenths of a px) -> sprite. Far pins form
+/// hundreds of groups; drawing each ring pixel by pixel cost more than the rest of the picture.
+static RINGS: Mutex<Vec<((u32, i32, i32), Arc<(i32, Vec<u32>)>)>> = Mutex::new(Vec::new());
+
+fn ring_sprite(col: u32, r: i32, t: f32) -> Arc<(i32, Vec<u32>)> {
+    let key = (col, r, (t * 10.0) as i32);
+    let mut kept = RINGS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(k) = kept.iter().find(|k| k.0 == key) {
+        return k.1.clone();
+    }
+    let side = (r + t.ceil() as i32 + 3) * 2 + 1;
+    let mut px = vec![0u32; (side * side) as usize];
+    let c = side as f32 / 2.0;
+    ring(&mut Buf { px: &mut px, w: side, h: side }, c, c, r as f32, t, col, Some(0xd00a_1220));
+    let out = Arc::new((side, px));
+    kept.push((key, out.clone()));
+    if kept.len() > 256 {
+        kept.remove(0);
+    }
+    out
+}
+
+/// Group counts, kept: (digits, size px) -> (w, h, premultiplied pixels): one GDI text per
+/// number and size, not one per group per picture.
+type Sprite = Arc<(i32, i32, Vec<u32>)>;
+static NUMBERS: Mutex<Vec<((String, i32), Sprite)>> = Mutex::new(Vec::new());
+
+fn number_sprite(n: &str, size: f32) -> Sprite {
+    let key = (n.to_string(), size as i32);
+    if let Some(k) = NUMBERS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|k| k.0 == key) {
+        return k.1.clone();
+    }
+    let (sw, sh) = ((size * 0.75 * n.len() as f32) as i32 + 8, (size * 1.6) as i32 + 2);
+    let mut px = vec![0u32; (sw * sh) as usize];
+    draw_texts(&mut px, sw, sh, &[T { x: 0, y: 0, w: sw, h: sh, s: n.to_string(), c: brand::TEXT, size, bold: true, right: false, center: true }]);
+    let out = Arc::new((sw, sh, px));
+    let mut kept = NUMBERS.lock().unwrap_or_else(|p| p.into_inner());
+    kept.push((key, out.clone()));
+    if kept.len() > 256 {
+        kept.remove(0);
+    }
+    out
+}
+
 /// A premultiplied sprite over the picture at an opacity.
 fn blit(px: &mut [u32], w: i32, h: i32, cx: i32, cy: i32, sprite: &(i32, Vec<u32>), a: f32) {
-    let (side, sp) = (sprite.0, &sprite.1);
-    let (x0, y0) = (cx - side / 2, cy - side / 2);
-    for y in 0..side {
-        for x in 0..side {
-            let (tx, ty) = (x0 + x, y0 + y);
-            let s = sp[(y * side + x) as usize];
-            if s >> 24 == 0 || tx < 0 || ty < 0 || tx >= w || ty >= h {
-                continue;
+    let side = sprite.0;
+    blit_wh(px, w, h, cx - side / 2, cy - side / 2, side, side, &sprite.1, a);
+}
+
+/// A premultiplied `sw` x `sh` sprite over the picture with its top left at (x0, y0).
+#[allow(clippy::too_many_arguments)]
+fn blit_wh(px: &mut [u32], w: i32, h: i32, x0: i32, y0: i32, sw: i32, sh: i32, sp: &[u32], a: f32) {
+    let a8 = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if a8 == 0 || sp.len() < (sw * sh).max(0) as usize {
+        return;
+    }
+    let (xs, xe) = ((-x0).max(0), sw.min(w - x0));
+    for y in 0..sh {
+        let ty = y0 + y;
+        if ty < 0 || ty >= h || xs >= xe {
+            continue;
+        }
+        let src = &sp[(y * sw + xs) as usize..(y * sw + xe) as usize];
+        let dst = &mut px[(ty * w + x0 + xs) as usize..(ty * w + x0 + xe) as usize];
+        for (d, &s) in dst.iter_mut().zip(src) {
+            if s >> 24 != 0 {
+                *d = brand::blend_pre(*d, s, a8);
             }
-            let i = (ty * w + tx) as usize;
-            let sa = (s >> 24) as f32 / 255.0 * a;
-            let d = px[i];
-            let ch = |sh: u32| ((((s >> sh) & 0xff) as f32 * a + ((d >> sh) & 0xff) as f32 * (1.0 - sa)).round() as u32).min(255);
-            px[i] = ch(24) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0);
         }
     }
 }
@@ -931,6 +1139,11 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
         let f = fly();
         (f.preset, f.speed)
     };
+    paint_with(&d, &s, cam, preset, speed, w, h)
+}
+
+/// `paint` for given data, state and camera (the benchmark paints without the game).
+pub(super) fn paint_with(d: &Arc<Data>, s: &St, cam: Option<Cam>, preset: Preset, speed: usize, w: i32, h: i32) -> Vec<u32> {
     let (flip, fov_h) = (FLIP.load(Ordering::Relaxed), FOV_H.load(Ordering::Relaxed));
     let k = (h as f32 / 1080.0).clamp(0.6, 2.5);
     let sz = |v: f32| (v * k) as i32;
@@ -943,102 +1156,89 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
     let (head, foot) = (sz(62.0), sz(32.0));
     let left_w = sz(300.0);
     let card_w = sz(380.0);
-    // pins
-    let mut sel_at: Option<[f32; 2]> = None;
+    // pins: projected (cheap maths, no command per pin), then a level of detail plan
     if let Some(c) = cam {
-        struct P<'a> {
-            i: usize,
-            q: [f32; 2],
-            depth: f32,
-            cat: &'a str,
-            name: &'a str,
-            done: bool,
-            hidden: bool,
-        }
-        let mut shown: Vec<P> = Vec::new();
+        let mut mk: Vec<Mk> = Vec::new();
+        let (bw, bh) = (w as f32 + 20.0, h as f32 + 20.0);
         for i in 0..d.locs.len() + s.pins.len() {
-            let Some((cat, name, p)) = pin_ref(&d, &s, i) else { continue };
-            if !visible_cat(&s, cat) {
+            let Some((cat, _, p)) = pin_ref(d, s, i) else { continue };
+            if !visible_cat(s, cat) {
                 continue;
             }
             let Some(q) = project(&c, flip, fov_h, aspect, p) else { continue };
             let (qx, qy) = (q[0] * w as f32, q[1] * h as f32);
-            if qx < -20.0 || qy < -20.0 || qx > w as f32 + 20.0 || qy > h as f32 + 20.0 || q[2] > 9000.0 {
+            if qx < -20.0 || qy < -20.0 || qx > bw || qy > bh || (lod(q[2]) == Lod::Cull && Some(i) != s.sel) {
                 continue;
             }
-            let done = s.done.contains(&done_key(cat, name));
-            let hidden = d.hidden_cats.contains(cat);
-            if Some(i) == s.sel {
-                sel_at = Some([qx, qy]);
-            }
-            shown.push(P { i, q: [qx, qy], depth: q[2], cat, name, done, hidden });
+            mk.push(Mk { i, q: [qx, qy], depth: q[2] });
         }
-        // far pins share cells; near ones and the selected pin stand alone
-        shown.sort_by(|a, b| b.depth.total_cmp(&a.depth));
-        let (near, far): (Vec<&P>, Vec<&P>) = shown.iter().partition(|p| p.depth < 450.0 || Some(p.i) == s.sel);
-        let far_q: Vec<[f32; 2]> = far.iter().map(|p| p.q).collect();
-        let mut b = Buf { px: &mut px, w, h };
         let fade = |depth: f32| (1.25 - depth / 5000.0).clamp(0.3, 1.0);
         let radius = |depth: f32| ((10.0 - depth / 700.0).clamp(4.5, 10.0) * k) as i32;
-        let mut singles: Vec<&P> = near.clone();
-        for g in cluster(&far_q, sz(30.0) as f32) {
-            if g.len() < 3 {
-                singles.extend(g.iter().map(|&j| far[j]));
-                continue;
+        let label_box = |m: &Mk| {
+            let lx = m.q[0] as i32 + radius(m.depth) + sz(6.0);
+            [lx, m.q[1] as i32 - sz(10.0), lx + sz(220.0), m.q[1] as i32 + sz(10.0)]
+        };
+        let pl = plan(&mk, s.sel, sz(30.0) as f32, label_box, w, h);
+        let mut b = Buf { px: &mut px, w, h };
+        let info = |n: usize| {
+            let (cat, name, _) = pin_ref(d, s, mk[n].i).unwrap_or(("", "", [0.0; 3]));
+            (cat, name, s.done.contains(&done_key(cat, name)), d.hidden_cats.contains(cat))
+        };
+        // far dots first, then the groups, then the icons, far to near
+        for &n in &pl.dots {
+            let (cat, _, done, _) = info(n);
+            let col = if done { 0xff4a_5260 } else { style(cat).0 };
+            let a = fade(mk[n].depth) * 0.9;
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                b.over(mk[n].q[0] as i32 + dx, mk[n].q[1] as i32 + dy, col, a);
             }
-            let (mut cx, mut cy, mut dep) = (0.0, 0.0, f32::MAX);
+        }
+        for g in &pl.groups {
+            let (mut cx, mut cy) = (0.0, 0.0);
             let mut by_cat: HashMap<&str, usize> = HashMap::new();
-            for &j in &g {
-                cx += far[j].q[0];
-                cy += far[j].q[1];
-                dep = dep.min(far[j].depth);
-                *by_cat.entry(far[j].cat).or_default() += 1;
+            for &n in g {
+                cx += mk[n].q[0];
+                cy += mk[n].q[1];
+                *by_cat.entry(info(n).0).or_default() += 1;
             }
             let (cx, cy) = (cx / g.len() as f32, cy / g.len() as f32);
-            let top = by_cat.iter().max_by_key(|e| *e.1).map_or("", |e| *e.0);
+            let top = by_cat.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map_or("", |e| *e.0);
             let (col, _) = style(top);
-            let r = sz(11.0) as f32 + (g.len() as f32).sqrt() * k;
-            let a = fade(dep);
-            ring(&mut b, cx, cy, r, 2.5 * k, brand::mix(col, 0xffff_ffff, 0.1) & 0x00ff_ffff | ((a * 255.0) as u32) << 24, Some(0xd00a_1220));
-            counts.push(T { x: cx as i32 - r as i32, y: cy as i32 - r as i32, w: r as i32 * 2, h: r as i32 * 2, s: g.len().to_string(), c: brand::TEXT, size: 12.0 * k, bold: true, right: false, center: true });
+            let r = (sz(11.0) as f32 + (g.len() as f32).sqrt() * k).round() as i32;
+            let a = fade(mk[g[0]].depth);
+            blit(b.px, w, h, cx as i32, cy as i32, &ring_sprite(brand::mix(col, 0xffff_ffff, 0.1) | 0xff00_0000, r, 2.5 * k), a);
+            let n = number_sprite(&g.len().to_string(), (12.0 * k).round());
+            blit_wh(b.px, w, h, cx as i32 - n.0 / 2, cy as i32 - n.1 / 2, n.0, n.1, &n.2, 1.0);
         }
-        // labels: the nearest single pins only
-        singles.sort_by(|a, b| b.depth.total_cmp(&a.depth));
-        let mut labels: Vec<(f32, usize)> = singles.iter().enumerate().filter(|(_, p)| p.depth < 1200.0).map(|(n, p)| (p.depth, n)).collect();
-        labels.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for p in &singles {
-            let (col, kind) = style(p.cat);
-            let r = radius(p.depth);
-            let sp = icon(col, if p.hidden { 4 } else { kind }, r, p.done);
-            blit(b.px, w, h, p.q[0] as i32, p.q[1] as i32, &sp, fade(p.depth));
-            if Some(p.i) == s.sel {
-                ring(&mut b, p.q[0], p.q[1], r as f32 + 7.0 * k, 2.5 * k, brand::TEAL, None);
+        for &n in &pl.singles {
+            let (cat, _, done, hidden) = info(n);
+            let (col, kind) = style(cat);
+            let r = radius(mk[n].depth);
+            let sp = icon(col, if hidden { 4 } else { kind }, r, done);
+            blit(b.px, w, h, mk[n].q[0] as i32, mk[n].q[1] as i32, &sp, fade(mk[n].depth));
+            if Some(mk[n].i) == s.sel {
+                ring(&mut b, mk[n].q[0], mk[n].q[1], r as f32 + 7.0 * k, 2.5 * k, brand::TEAL, None);
             }
         }
         // labels: the selected pin's first, then the nearest; none over another
-        let order = singles.iter().enumerate().filter(|(_, p)| Some(p.i) == s.sel).map(|x| x.0).chain(labels.iter().take(28).map(|x| x.1));
-        let mut placed: Vec<[i32; 4]> = Vec::new();
-        for n in order {
-            let p = singles[n];
-            let mine = Some(p.i) == s.sel;
-            let (r, a) = (radius(p.depth), fade(p.depth));
-            let lx = p.q[0] as i32 + r + sz(6.0);
-            let rect = [lx, p.q[1] as i32 - sz(10.0), lx + sz(220.0), p.q[1] as i32 + sz(10.0)];
-            if placed.iter().any(|o| rect[0] < o[2] && o[0] < rect[2] && rect[1] < o[3] && o[1] < rect[3]) {
-                continue;
-            }
-            placed.push(rect);
-            let label = format!("{}  {}", p.name, metres(p.depth));
-            let lc = if p.done { brand::DIM } else if p.hidden { brand::GOLD } else { brand::TEXT };
-            text(lx, p.q[1] as i32 - sz(10.0), sz(320.0), sz(20.0), &label, lc & 0x00ff_ffff | ((a * 255.0) as u32) << 24, if mine { 15.0 } else { 13.0 }, mine, false);
+        for &n in &pl.labels {
+            let (_, name, done, hidden) = info(n);
+            let mine = Some(mk[n].i) == s.sel;
+            let a = fade(mk[n].depth);
+            let [lx, ly, ..] = label_box(&mk[n]);
+            let label = format!("{name}  {}", metres(mk[n].depth));
+            let lc = if done { brand::DIM } else if hidden { brand::GOLD } else { brand::TEXT };
+            text(lx, ly, sz(320.0), sz(20.0), &label, lc & 0x00ff_ffff | ((a * 255.0) as u32) << 24, if mine { 15.0 } else { 13.0 }, mine, false);
         }
-        // measure line between the two marked points
+        // measure line between the two marked points, cut where it passes behind the camera
         let ms: Vec<[f32; 2]> = s.measure3.iter().filter_map(|p| project(&c, flip, fov_h, aspect, *p)).map(|q| [q[0] * w as f32, q[1] * h as f32]).collect();
         for q in &ms {
             ring(&mut b, q[0], q[1], 5.0 * k, 2.0 * k, brand::VIOLET, Some(0xff8a_5cff));
         }
-        if ms.len() == 2 {
-            line(&mut b, ms[0], ms[1], brand::VIOLET, 3.0 * k, 1.0);
+        if s.measure3.len() == 2
+            && let Some((qa, qb)) = project_segment(&c, flip, fov_h, aspect, s.measure3[0], s.measure3[1])
+        {
+            line(&mut b, [qa[0] * w as f32, qa[1] * h as f32], [qb[0] * w as f32, qb[1] * h as f32], brand::VIOLET, 3.0 * k, 1.0);
         }
         if s.measure3.len() == 2 {
             let (a3, b3) = (s.measure3[0], s.measure3[1]);
@@ -1070,7 +1270,6 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
     } else {
         text(w / 2 - sz(300.0), h / 2 - sz(20.0), sz(600.0), sz(40.0), tr("Starting the map camera..."), brand::TEXT, 18.0, true, false);
     }
-    let _ = sel_at;
     let mut b = Buf { px: &mut px, w, h };
     // header: the banner, the mark and the title
     b.banner(0, 0, w, head, 0.9);
@@ -1258,14 +1457,13 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
         b.rect(w / 2 - sz(300.0), head + sz(14.0), sz(3.0), sz(34.0), brand::TEAL);
         text(w / 2 - sz(288.0), head + sz(14.0), sz(580.0), sz(34.0), t, brand::TEAL, 15.0, true, false);
     }
-    drop(s);
     texts.extend(counts);
     draw_texts(&mut px, w, h, &texts);
     px
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn cam(yaw: f32, pitch: f32) -> Cam {
@@ -1496,6 +1694,200 @@ mod tests {
         assert!(held(&[0x57]));
         clear_held();
         assert!(!held(&[0x57, 0xff]));
+    }
+
+    // ---- projection, clipping, order, labels, level of detail ----
+
+    #[test]
+    fn points_behind_and_beside_are_culled() {
+        for flip in [false, true] {
+            for yaw in [0.0f32, 45.0, 135.0, 270.0] {
+                let c = Cam { pos: [10.0, 20.0, 30.0], ..cam(yaw, -20.0) };
+                let (f, r, u) = basis(&c, flip);
+                let at = |a: f32, b: f32, z: f32| add(add(add(c.pos, f, z), r, a), u, b);
+                assert!(project(&c, flip, false, 16.0 / 9.0, at(0.0, 0.0, -5.0)).is_none(), "behind");
+                assert!(project(&c, flip, false, 16.0 / 9.0, at(3.0, 2.0, -0.01)).is_none(), "just behind");
+                assert!(project(&c, flip, false, 16.0 / 9.0, at(0.0, 0.0, NEAR * 0.9)).is_none(), "inside the near plane");
+                let q = project(&c, flip, false, 16.0 / 9.0, at(0.0, 0.0, NEAR * 1.1)).unwrap();
+                assert!((q[0] - 0.5).abs() < 1e-3 && (q[1] - 0.5).abs() < 1e-3);
+                // far to the side: projected, but off the screen (the painter drops it)
+                let side = project(&c, flip, false, 16.0 / 9.0, at(500.0, 0.0, 10.0)).unwrap();
+                assert!(side[0] > 1.0);
+            }
+        }
+        assert_eq!(lod(-1.0), Lod::Cull);
+        assert_eq!(lod(f32::NAN), Lod::Cull);
+    }
+
+    #[test]
+    fn segments_are_cut_at_the_near_plane() {
+        let c = cam(0.0, 0.0);
+        let a = [10.0, 100.0, 0.0];
+        // both ahead: as projected
+        let (qa, qb) = project_segment(&c, false, false, 1.0, a, [-10.0, 50.0, 5.0]).unwrap();
+        assert_eq!(Some(qa), project(&c, false, false, 1.0, a));
+        assert!((qb[2] - 50.0).abs() < 1e-3);
+        // one behind: that end moves to the near plane, on the same side of the screen as the
+        // segment really runs (projecting the end behind would flip it to the other side)
+        let behind = [-10.0, -100.0, 0.0];
+        assert!(project(&c, false, false, 1.0, behind).is_none());
+        let (qa, qb) = project_segment(&c, false, false, 1.0, a, behind).unwrap();
+        assert_eq!(Some(qa), project(&c, false, false, 1.0, a));
+        assert!((qb[2] - NEAR).abs() < 0.01, "cut at the near plane: {qb:?}");
+        // the cut point is where the line meets y = NEAR: x = 10 - 20 * (100 - NEAR) / 200 ~ 0
+        assert!((qb[0] - 0.5).abs() < 0.2);
+        let (qc, _) = project_segment(&c, false, false, 1.0, behind, a).unwrap();
+        assert_eq!(qc, qb, "either way round");
+        // both behind: nothing
+        assert!(project_segment(&c, false, false, 1.0, behind, [5.0, -3.0, 1.0]).is_none());
+    }
+
+    fn mk(i: usize, x: f32, y: f32, depth: f32) -> Mk {
+        Mk { i, q: [x, y], depth }
+    }
+
+    #[test]
+    fn pins_paint_far_to_near() {
+        let m = [mk(0, 0.0, 0.0, 10.0), mk(1, 0.0, 0.0, 300.0), mk(2, 0.0, 0.0, 10.0), mk(3, 0.0, 0.0, 50.0)];
+        assert_eq!(depth_order(&m), vec![1, 3, 0, 2], "far first; equal depths by index");
+        let p = plan(&m, None, 30.0, |m| [m.q[0] as i32, 0, m.q[0] as i32 + 1, 1], 100, 100);
+        assert_eq!(p.singles, vec![1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn labels_do_not_pile_up() {
+        // the first box wins; one overlapping it is skipped; one beside it is kept
+        let boxes = [[0, 0, 100, 20], [50, 10, 150, 30], [100, 0, 200, 20], [0, 20, 100, 40], [-300, 0, -1, 20], [10, 5, 20, 15]];
+        assert_eq!(declutter(&boxes, 1000, 1000, 10), vec![0, 2, 3]);
+        assert_eq!(declutter(&boxes, 1000, 1000, 2), vec![0, 2], "at most max");
+        // a crowd: whatever is kept, no two boxes overlap
+        let crowd: Vec<[i32; 4]> = (0..400).map(|i| {
+            let (x, y) = ((i * 37 % 500) as i32, (i * 91 % 300) as i32);
+            [x, y, x + 120, y + 20]
+        }).collect();
+        let kept = declutter(&crowd, 640, 360, 1000);
+        for (n, &a) in kept.iter().enumerate() {
+            for &b in &kept[n + 1..] {
+                let (p, q) = (crowd[a], crowd[b]);
+                assert!(!(p[0] < q[2] && q[0] < p[2] && p[1] < q[3] && q[1] < p[3]), "{p:?} {q:?}");
+            }
+        }
+        // in the plan: the selected pin's label first even when far, then the nearest
+        let m = [mk(0, 100.0, 100.0, 900.0), mk(1, 105.0, 100.0, 20.0), mk(2, 400.0, 100.0, 30.0), mk(3, 600.0, 100.0, 1500.0)];
+        let p = plan(&m, Some(0), 30.0, |m| [m.q[0] as i32, m.q[1] as i32 - 10, m.q[0] as i32 + 100, m.q[1] as i32 + 10], 1000, 1000);
+        assert_eq!(p.labels, vec![0, 2], "1 overlaps the selected pin's label; 3 is too far for one");
+    }
+
+    #[test]
+    fn level_of_detail_by_distance() {
+        assert_eq!([lod(10.0), lod(LOD_FULL + 1.0), lod(LOD_ICON + 1.0), lod(LOD_DOT + 1.0)], [Lod::Full, Lod::Icon, Lod::Dot, Lod::Cull]);
+        let lbl = |m: &Mk| [m.q[0] as i32, m.q[1] as i32, m.q[0] as i32 + 10, m.q[1] as i32 + 10];
+        // near pins stand alone even when crowded; mid ones group; far lone ones are dots
+        let mut m: Vec<Mk> = (0..5).map(|i| mk(i, 10.0 + i as f32, 10.0, 100.0)).collect();
+        m.extend((5..10).map(|i| mk(i, 200.0 + i as f32, 10.0, 1000.0)));
+        m.push(mk(10, 500.0, 10.0, 1000.0));
+        m.push(mk(11, 700.0, 10.0, 5000.0));
+        m.push(mk(12, 900.0, 10.0, 5000.0));
+        let p = plan(&m, None, 30.0, lbl, 1000, 1000);
+        assert_eq!(p.groups, vec![vec![5, 6, 7, 8, 9]]);
+        let mut singles = p.singles.clone();
+        singles.sort();
+        assert_eq!(singles, vec![0, 1, 2, 3, 4, 10]);
+        assert_eq!(p.dots, vec![11, 12]);
+        // the selected pin stands alone wherever it is
+        let p = plan(&m, Some(7), 30.0, lbl, 1000, 1000);
+        assert!(p.singles.contains(&7) && p.groups.iter().all(|g| !g.contains(&7)));
+        // too many icons: the farthest become dots, the selected one stays an icon
+        let many: Vec<Mk> = (0..MAX_ICONS + 100).map(|i| mk(i, (i * 40) as f32, 0.0, 10.0 + i as f32 * 0.5)).collect();
+        let far = MAX_ICONS + 99;
+        let p = plan(&many, Some(far), 30.0, lbl, 100_000, 1000);
+        assert_eq!(p.singles.len(), MAX_ICONS);
+        assert!(p.singles.contains(&far));
+        assert_eq!(p.dots.len(), 100);
+        assert!(p.dots.iter().all(|&n| many[n].depth > 10.0 + (MAX_ICONS as f32 - 100.0) * 0.5 - 1.0), "the dots are the far ones");
+        assert!(p.labels.len() <= MAX_LABELS);
+    }
+
+    /// `n` markers spread over a square `side` m wide around the origin, in eight layers, two of
+    /// them Altify markers; the same every run.
+    pub(crate) fn markers(n: usize, side: f32) -> Vec<Loc> {
+        let mut seed = 0x2545_f491_u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f32 / (1u64 << 53) as f32
+        };
+        let cats = ["missions", "mission spots", "collectibles", "shops", "events", "landmarks", "event starts", "unidentified"];
+        (0..n)
+            .map(|i| {
+                let cat = cats[i % cats.len()];
+                Loc {
+                    cat: cat.into(),
+                    name: format!("Marker {i} of {cat}"),
+                    p: [(rnd() - 0.5) * side, (rnd() - 0.5) * side, rnd() * 60.0],
+                    conf: "medium".into(),
+                    notes: String::new(),
+                    src: String::new(),
+                    hidden: matches!(cat, "events" | "event starts"),
+                    id: format!("{i:012x}"),
+                    cmd: String::new(),
+                    interior: false,
+                    floor: None,
+                    entry: None,
+                    tp: true,
+                }
+            })
+            .collect()
+    }
+
+    /// The median of nine timed runs after two warm-up runs, in milliseconds.
+    pub(crate) fn median_ms(mut f: impl FnMut()) -> f64 {
+        f();
+        f();
+        let mut t: Vec<f64> = (0..9)
+            .map(|_| {
+                let a = Instant::now();
+                f();
+                a.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    }
+
+    /// One 3D overlay picture may take this long (it is redrawn at most about 30 times a second
+    /// while the camera moves, on the overlay thread, not the game's).
+    const PAINT_BUDGET_MS: f64 = 33.0;
+
+    /// The two paint benchmarks run one at a time.
+    pub(crate) static BENCH: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn paints_5000_markers_within_budget() {
+        let _b = BENCH.lock().unwrap_or_else(|p| p.into_inner());
+        let d = Arc::new(data_of(markers(5000, 6000.0), None));
+        let mut s = St::empty();
+        s.player = Some(([0.0, 0.0, 10.0], 30.0));
+        s.sel = Some(42);
+        s.mode = Mode::Card;
+        s.legend = true;
+        let (w, h) = (1920, 1080);
+        let views = [
+            ("above, looking down at the middle", Cam { pos: [0.0, -1800.0, 900.0], yaw: 0.0, pitch: -30.0, roll: 0.0, fov: 60.0 }),
+            ("low, along the ground", Cam { pos: [0.0, -3200.0, 40.0], yaw: 0.0, pitch: -2.0, roll: 0.0, fov: 60.0 }),
+            ("top-down from high", Cam { pos: [0.0, 0.0, 4000.0], yaw: 0.0, pitch: -89.5, roll: 0.0, fov: 60.0 }),
+        ];
+        for (what, c) in views {
+            // how many of the 5000 this view has in front of it
+            let seen = d.locs.iter().filter(|l| project(&c, false, false, w as f32 / h as f32, l.p).is_some_and(|q| (0.0..=1.0).contains(&q[0]) && (0.0..=1.0).contains(&q[1]))).count();
+            let ms = median_ms(|| {
+                let px = paint_with(&d, &s, Some(c), Preset::Free, 3, w, h);
+                assert_eq!(px.len(), (w * h) as usize);
+            });
+            println!("3D overlay, 5000 markers ({seen} on screen), {what}, {w}x{h}: {ms:.1} ms (budget {PAINT_BUDGET_MS} ms)");
+            assert!(ms < PAINT_BUDGET_MS, "{what}: {ms:.1} ms");
+        }
     }
 
     #[test]
