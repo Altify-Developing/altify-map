@@ -174,6 +174,10 @@ pub mod tpx {
     pub fn tpv(_g: &Game, p: [f32; 3], _what: &str) -> String {
         super::host().map_or_else(|| "no host".into(), |h| h.teleport(p, true))
     }
+    /// One chat line run by the trainer (a marker's command), and its reply.
+    pub fn chat(line: &str) -> String {
+        super::host().map_or_else(|| "no host".into(), |h| h.run_line(crate::ws_api::LINE_CHAT, line))
+    }
     /// worldsmith's own `sky` / `skyv` (its tpx.rs stays in the host).
     pub fn sky(_g: &Game, car: bool) -> String {
         super::host().map_or_else(|| "no host".into(), |h| h.run_line(crate::ws_api::LINE_CHAT, if car { "skyv" } else { "sky" }))

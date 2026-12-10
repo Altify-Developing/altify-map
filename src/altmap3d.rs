@@ -874,10 +874,6 @@ fn ring(b: &mut Buf, cx: f32, cy: f32, r: f32, t: f32, col: u32, fill: Option<u3
     }
 }
 
-fn metres(m: f32) -> String {
-    if m >= 1000.0 { format!("{:.2} km", m / 1000.0) } else { format!("{m:.0} m") }
-}
-
 /// The 3D map's overlay for the whole game window.
 pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
     let d = data();
@@ -1100,10 +1096,11 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
             text(cx + sz(24.0), y, cw - sz(24.0), sz(28.0), &name, brand::TEXT, 13.0, n == s.res_row, false);
         }
     } else if let Some((cat, name, p)) = s.sel.and_then(|i| pin(&d, &s, i)) {
-        let loc = s.sel.and_then(|i| d.locs.get(i));
         let hidden = d.hidden_cats.contains(&cat);
         let full = s.mode == Mode::Card;
-        let ch = if full { sz(520.0) } else { sz(214.0) };
+        let (rows, mut buttons) = card(&d, &s, s.sel.unwrap_or(usize::MAX), full);
+        buttons.insert(buttons.iter().position(|b| b.0 == "M").unwrap_or(buttons.len()), ("F", tr("Fly to pin")));
+        let ch = sz(56.0) + if hidden { sz(28.0) } else { 0 } + (rows.len() as i32 + i32::from(full)) * sz(25.0) + if full { sz(8.0) + sz(14.0) + buttons.len() as i32 * sz(35.0) } else { sz(30.0) } + sz(10.0);
         b.rect(cx0, cy0, card_w, ch, 0xe810_1828);
         b.rect(cx0, cy0, sz(3.0), ch, if hidden { brand::GOLD } else { brand::TEAL });
         let (col, kind) = style(&cat);
@@ -1118,42 +1115,22 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
             text(cx + sz(88.0), y, cw - sz(88.0), sz(26.0), tr("Altify marker: not on the game's map"), brand::GOLD, 12.0, false, false);
             y += sz(28.0);
         }
-        let mut line_ = |label: &str, v: String, c: u32| {
+        let rows = rows.into_iter().chain(cam.filter(|_| full).map(|c| (tr("From camera"), metres(dist3(c.pos, p)), Tone::Text)));
+        for (label, v, tone) in rows {
+            let c = match tone {
+                Tone::Text => brand::TEXT,
+                Tone::Dim => brand::DIM,
+                Tone::Layer => col,
+                Tone::Gold => brand::GOLD,
+            };
             text(cx, y, sz(110.0), sz(24.0), label, brand::DIM, 13.0, false, false);
             text(cx + sz(112.0), y, cw - sz(112.0), sz(24.0), &v, c, 14.0, false, false);
             y += sz(25.0);
-        };
-        line_(tr("Layer"), cat.clone(), col);
-        line_(tr("Confidence"), loc.map_or_else(|| tr("your pin").to_string(), |l| if l.conf.is_empty() { "-".into() } else { l.conf.clone() }), brand::TEXT);
-        if let Some(me) = s.player {
-            line_(tr("Distance"), metres(((me.0[0] - p[0]).powi(2) + (me.0[1] - p[1]).powi(2)).sqrt()), brand::TEXT);
         }
+        let _ = &name;
         if full {
-            line_(tr("Coordinates"), format!("{:.1}, {:.1}, {:.1}", p[0], p[1], p[2]), brand::TEXT);
-            if let Some(c) = cam {
-                line_(tr("From camera"), metres(dist3(c.pos, p)), brand::TEXT);
-            }
-            if let Some(l) = loc {
-                if !l.notes.is_empty() {
-                    line_(tr("Notes"), l.notes.clone(), brand::TEXT);
-                }
-                if !l.src.is_empty() {
-                    line_(tr("Source"), l.src.clone(), brand::DIM);
-                }
-            }
-            let done = s.done.contains(&done_key(&cat, &name));
-            line_(tr("Done"), if done { tr("yes").into() } else { tr("no").into() }, if done { brand::TEAL } else { brand::DIM });
             y += sz(8.0);
-            let mine = cat == MY_PINS;
-            let buttons: [(&str, &str); 6] = [
-                ("T", tr("Teleport")),
-                ("V", tr("In vehicle")),
-                ("H", tr("+300 m")),
-                ("F", tr("Fly to pin")),
-                ("M", if done { tr("Not done") } else { tr("Mark done") }),
-                ("Del", if mine { tr("Remove pin") } else { "" }),
-            ];
-            for (key, what) in buttons.iter().filter(|b| !b.1.is_empty()) {
+            for (key, what) in buttons.iter() {
                 b.rect(cx, y, cw, sz(30.0), 0xff16_2a3a);
                 b.rect(cx, y, sz(44.0), sz(30.0), if hidden { brand::GOLD } else { brand::TEAL });
                 text(cx, y, sz(44.0), sz(30.0), &format!("  {key}"), 0xff05_1018, 14.0, true, false);

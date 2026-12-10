@@ -127,6 +127,34 @@ pub struct Loc {
     pub src: String,
     /// An Altify marker: not on the game's own map.
     pub hidden: bool,
+    /// The generator's stable id ("" in older files).
+    pub id: String,
+    /// The trainer's chat command for it (`/event start carcrash`, `/tp "Strip club"`), or "".
+    pub cmd: String,
+    /// An interior: `floor` is the z of its floor, `entry` a point outside it.
+    pub interior: bool,
+    pub floor: Option<f32>,
+    pub entry: Option<[f32; 3]>,
+    /// False when a plain teleport cannot reach it (a minigame map whose parts must load first).
+    pub tp: bool,
+}
+
+/// Where a teleport to a pin goes, and what to say about it: an interior's entry point outside,
+/// unless `inside` (or no entry point is known), then its floor. Err: a teleport cannot reach it.
+fn tp_target(l: Option<&Loc>, p: [f32; 3], inside: bool) -> Result<([f32; 3], &'static str), String> {
+    let Some(l) = l else { return Ok((p, "")) };
+    if !l.tp {
+        return Err(format!("{}: {}", tr("not by teleport"), if l.notes.is_empty() { tr("its map must load first") } else { l.notes.as_str() }));
+    }
+    if !l.interior {
+        return Ok((p, ""));
+    }
+    let floor = [p[0], p[1], l.floor.unwrap_or(p[2])];
+    match (inside, l.entry) {
+        (false, Some(e)) => Ok((e, tr("to the entry"))),
+        (false, None) => Ok((floor, tr("inside: no entry point known"))),
+        (true, _) => Ok((floor, tr("inside"))),
+    }
 }
 
 struct Base {
@@ -406,8 +434,30 @@ fn parse_locations_report(text: &str) -> (Vec<Loc>, Option<String>) {
         if cat.is_empty() || !x.is_finite() || !y.is_finite() {
             continue;
         }
-        let hidden = f.iter().any(|(k, v)| k == "hidden" && *v == J::Lit(true));
-        out.push(Loc { cat, name: s("name"), p: [x, y, n("z").filter(|z| z.is_finite()).unwrap_or(0.0)], conf: s("conf"), notes: s("notes"), src: s("src"), hidden });
+        let flag = |k: &str, want: bool| f.iter().any(|(n, v)| n == k && *v == J::Lit(want));
+        let entry = f.iter().find(|(k, _)| k == "entry").and_then(|(_, v)| match v {
+            J::Arr(a) if a.len() == 3 => {
+                let n: Vec<f32> = a.iter().filter_map(|x| if let J::Num(x) = x { Some(*x as f32) } else { None }).filter(|x| x.is_finite()).collect();
+                (n.len() == 3).then(|| [n[0], n[1], n[2]])
+            }
+            _ => None,
+        });
+        out.push(Loc {
+            cat,
+            name: s("name"),
+            p: [x, y, n("z").filter(|z| z.is_finite()).unwrap_or(0.0)],
+            conf: s("conf"),
+            notes: s("notes"),
+            src: s("src"),
+            hidden: flag("hidden", true),
+            id: s("id"),
+            // a command is one chat line: nothing else is run from the file
+            cmd: Some(s("cmd")).filter(|c| c.starts_with('/') && !c.contains(['\n', '\r']) && c.len() <= 200).unwrap_or_default(),
+            interior: flag("interior", true),
+            floor: n("floor").filter(|z| z.is_finite()),
+            entry,
+            tp: !flag("tp", false),
+        });
     }
     let note = if total > MAX_LOCATIONS && out.len() >= MAX_LOCATIONS {
         Some(format!("{total} entries, only the first {MAX_LOCATIONS} read"))
@@ -754,14 +804,38 @@ enum Job {
     Measure3D(view3d::Cam),
     /// 3D: teleport (0), in vehicle (1) or +300 m (2) to where the camera looks.
     GoLook(view3d::Cam, u8),
+    /// A marker's trainer command, as a chat line.
+    Run(String),
+}
+
+/// The teleport job for a pin (T 0, V 1, H 2, I 3 inside on foot), or the reason there is none.
+fn tp_job(l: Option<&Loc>, p: [f32; 3], name: &str, how: u8) -> Result<Job, String> {
+    let (to, note) = tp_target(l, p, how == 3)?;
+    let n = if note.is_empty() { name.to_string() } else { format!("{name} ({note})") };
+    Ok(match how {
+        0 | 3 => Job::Go(to, n),
+        1 => Job::GoCar(to, n),
+        _ => Job::Sky(to, n),
+    })
 }
 
 fn run_job(g: &Game, j: Job) -> String {
-    // a teleport leaves map mode first: the game gets its camera back and you are unfrozen
-    if matches!(j, Job::Go(..) | Job::GoCar(..) | Job::Sky(..) | Job::GoLook(..)) && view3d::engaged() {
+    // a teleport or a command leaves map mode first: the game gets its camera back, you are
+    // unfrozen and time runs (an event started with the game held would not start)
+    if matches!(j, Job::Go(..) | Job::GoCar(..) | Job::Sky(..) | Job::GoLook(..) | Job::Run(..)) && view3d::engaged() {
         view3d::leave();
     }
     match j {
+        Job::Run(line) => {
+            OPEN.store(false, Ordering::Relaxed);
+            bump();
+            let r = crate::tpx::chat(&line);
+            crate::log!("altmap: ran {line}: {r}");
+            if let Some(h) = crate::ws_api::host() {
+                h.say(&format!("{line}: {r}"));
+            }
+            format!("{line}: {r}")
+        }
         Job::Pin3D(c) => {
             let (p, hit) = view3d::look_at(c);
             let name = {
@@ -810,6 +884,87 @@ fn run_job(g: &Game, j: Job) -> String {
             format!("{} {name}", tr("dropped"))
         }
     }
+}
+
+/// Compass bearing from `a` to `b`: degrees clockwise from north (+y), and its 8-point name.
+fn bearing(a: [f32; 3], b: [f32; 3]) -> (f32, &'static str) {
+    let deg = (b[0] - a[0]).atan2(b[1] - a[1]).to_degrees().rem_euclid(360.0);
+    let names = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    (deg, names[((deg + 22.5) / 45.0) as usize % 8])
+}
+
+fn metres(m: f32) -> String {
+    if m >= 1000.0 { format!("{:.2} km", m / 1000.0) } else { format!("{m:.0} m") }
+}
+
+/// How a card row is coloured.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tone {
+    Text,
+    Dim,
+    /// The pin's layer colour.
+    Layer,
+    Gold,
+}
+
+/// What a pin's card says: (label, value, tone) rows and (key, action) buttons. `full`: the whole
+/// card (Enter), else the short one the 3D view shows while a pin is selected.
+fn card(d: &Data, s: &St, i: usize, full: bool) -> (Vec<(&'static str, String, Tone)>, Vec<(&'static str, &'static str)>) {
+    let (mut rows, mut keys) = (Vec::new(), Vec::new());
+    let Some((cat, name, p)) = pin_ref(d, s, i) else { return (rows, keys) };
+    let loc = d.locs.get(i);
+    rows.push((tr("Layer"), cat.to_string(), Tone::Layer));
+    if full {
+        rows.push((tr("Coordinates"), format!("{:.1}, {:.1}, {:.1}", p[0], p[1], p[2]), Tone::Text));
+    }
+    if let Some((me, _)) = s.player {
+        let flat = (me[0] - p[0]).hypot(me[1] - p[1]);
+        let (deg, compass) = bearing(me, p);
+        rows.push((tr("From you"), format!("{}  ·  {compass} {deg:.0}\u{b0}  ·  {:+.0} m", metres(flat), p[2] - me[2]), Tone::Text));
+    }
+    rows.push((tr("Confidence"), loc.map_or_else(|| tr("your pin").to_string(), |l| if l.conf.is_empty() { "-".into() } else { l.conf.clone() }), Tone::Text));
+    if let Some(l) = loc {
+        if !l.tp {
+            rows.push((tr("Teleport"), tr("not directly: see the notes").into(), Tone::Gold));
+        } else if l.interior {
+            let floor = l.floor.unwrap_or(p[2]);
+            let v = match l.entry {
+                Some(e) => format!("{} {floor:.1}  ·  {} {:.0}, {:.0}, {:.0}", tr("floor"), tr("entry"), e[0], e[1], e[2]),
+                None => format!("{} {floor:.1}  ·  {}", tr("floor"), tr("no entry point: T goes inside")),
+            };
+            rows.push((tr("Interior"), v, Tone::Text));
+        }
+        if !l.cmd.is_empty() {
+            rows.push((tr("Command"), l.cmd.clone(), Tone::Gold));
+        }
+        if full && !l.notes.is_empty() {
+            rows.push((tr("Notes"), l.notes.clone(), Tone::Text));
+        }
+        if full && !l.src.is_empty() {
+            rows.push((tr("Source"), l.src.clone(), Tone::Dim));
+        }
+    }
+    let done = s.done.contains(&done_key(cat, name));
+    if full {
+        rows.push((tr("Done"), if done { tr("yes").into() } else { tr("no").into() }, if done { Tone::Layer } else { Tone::Dim }));
+    }
+    let interior = loc.is_some_and(|l| l.interior);
+    if loc.is_none_or(|l| l.tp) {
+        keys.push(("T", if interior && loc.is_some_and(|l| l.entry.is_some()) { tr("Teleport to the entry") } else { tr("Teleport") }));
+        if interior {
+            keys.push(("I", tr("Teleport inside")));
+        }
+        keys.push(("V", tr("In vehicle")));
+    }
+    keys.push(("H", tr("+300 m")));
+    if loc.is_some_and(|l| !l.cmd.is_empty()) {
+        keys.push(("X", tr("Run the command")));
+    }
+    keys.push(("M", if done { tr("Not done") } else { tr("Mark done") }));
+    if cat == MY_PINS {
+        keys.push(("Del", tr("Remove pin")));
+    }
+    (rows, keys)
 }
 
 /// The view's centre in the world (the player when following).
@@ -1043,24 +1198,51 @@ fn key(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
                 save_pins(s);
             }
         }
-        0x54 | 0x56 | 0x48 => {
+        0x54 | 0x56 | 0x48 | 0x49 => {
+            let how = tp_how(vk);
             // on the selected pin, else the crosshair (ground found on arrival)
-            let (p, n) = match &sel {
-                Some((_, (_, n, p))) => (*p, n.clone()),
+            return match &sel {
+                Some((i, (_, n, p))) => pin_job(d, s, *i, *p, n, how),
                 None => {
                     let c = focus(s);
-                    ([c[0], c[1], s.player.map_or(50.0, |p| p.0[2])], format!("{:.0}, {:.0}", c[0], c[1]))
+                    tp_job(None, [c[0], c[1], s.player.map_or(50.0, |p| p.0[2])], &format!("{:.0}, {:.0}", c[0], c[1]), how).ok()
                 }
             };
-            return Some(match vk {
-                0x54 => Job::Go(p, n),
-                0x56 => Job::GoCar(p, n),
-                _ => Job::Sky(p, n),
-            });
         }
+        0x58 => return run_cmd(d, s),
         _ => {}
     }
     None
+}
+
+/// T on foot, V in your vehicle, H +300 m, I inside (interiors) on foot.
+fn tp_how(vk: u16) -> u8 {
+    match vk {
+        0x54 => 0,
+        0x56 => 1,
+        0x48 => 2,
+        _ => 3,
+    }
+}
+
+/// The teleport to the selected pin `i`, or a toast saying why not.
+fn pin_job(d: &Data, s: &mut St, i: usize, p: [f32; 3], name: &str, how: u8) -> Option<Job> {
+    match tp_job(d.locs.get(i), p, name, how) {
+        Ok(j) => Some(j),
+        Err(e) => {
+            s.toast = Some((e, std::time::Instant::now()));
+            None
+        }
+    }
+}
+
+/// X: the selected marker's trainer command.
+fn run_cmd(d: &Data, s: &mut St) -> Option<Job> {
+    let cmd = s.sel.and_then(|i| d.locs.get(i)).map(|l| l.cmd.clone()).filter(|c| !c.is_empty());
+    if cmd.is_none() && s.sel.is_some() {
+        s.toast = Some((tr("no trainer command for this pin").into(), std::time::Instant::now()));
+    }
+    cmd.map(Job::Run)
 }
 
 /// 3D map mode keys (Map and Card; the layers and search lists use `key`). Movement keys are read
@@ -1164,21 +1346,14 @@ fn key3d(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
         }
         0x50 => return cam.map(Job::Pin3D),
         0x52 => return cam.map(Job::Measure3D),
-        0x54 | 0x56 | 0x48 => {
-            let how = match vk {
-                0x54 => 0,
-                0x56 => 1,
-                _ => 2,
-            };
+        0x54 | 0x56 | 0x48 | 0x49 => {
+            let how = tp_how(vk);
             return match &sel {
-                Some((_, (_, n, p))) => Some(match how {
-                    0 => Job::Go(*p, n.clone()),
-                    1 => Job::GoCar(*p, n.clone()),
-                    _ => Job::Sky(*p, n.clone()),
-                }),
-                None => cam.map(|c| Job::GoLook(c, how)),
+                Some((i, (_, n, p))) => pin_job(d, s, *i, *p, n, how),
+                None => cam.map(|c| Job::GoLook(c, if how == 3 { 0 } else { how })),
             };
         }
+        0x58 => return run_cmd(d, s),
         _ => {}
     }
     None
@@ -1646,12 +1821,10 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
                 }
             }
             _ => {
-                if let Some((cat, name, p)) = s.sel.and_then(|i| pin(&d, &s, i)) {
-                    let loc = s.sel.and_then(|i| d.locs.get(i));
+                if let Some((cat, name, _)) = s.sel.and_then(|i| pin(&d, &s, i)) {
                     let (col, kind) = style(&cat);
                     cv.shape(lx + sz(10.0), py0 + sz(30.0), sz(9.0), kind, col);
                     text(lx + sz(28.0), py0 + sz(12.0), lw - sz(28.0), sz(36.0), &name, TEXT, 20.0, true, false);
-                    let done = s.done.contains(&done_key(&cat, &name));
                     let mut y = py0 + sz(58.0);
                     if d.hidden_cats.contains(&cat) {
                         cv.rect(lx, y + sz(3.0), sz(78.0), sz(20.0), crate::brand::GOLD);
@@ -1659,31 +1832,20 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
                         text(lx + sz(88.0), y, lw - sz(88.0), sz(26.0), tr("Altify marker: not on the game's map"), crate::brand::GOLD, 12.0, false, false);
                         y += sz(28.0);
                     }
-                    let mut line = |label: &str, v: String, c: u32| {
+                    let (rows, buttons) = card(&d, &s, s.sel.unwrap_or(usize::MAX), true);
+                    for (label, v, tone) in rows {
+                        let c = match tone {
+                            Tone::Text => TEXT,
+                            Tone::Dim => DIM,
+                            Tone::Layer => col,
+                            Tone::Gold => crate::brand::GOLD,
+                        };
                         text(lx, y, sz(110.0), sz(26.0), label, DIM, 14.0, false, false);
                         text(lx + sz(112.0), y, lw - sz(112.0), sz(26.0), &v, c, 15.0, false, false);
                         y += sz(28.0);
-                    };
-                    line(tr("Layer"), cat.clone(), col);
-                    line(tr("Coordinates"), format!("{:.1}, {:.1}, {:.1}", p[0], p[1], p[2]), TEXT);
-                    if let Some(me) = s.player {
-                        let m = ((me.0[0] - p[0]).powi(2) + (me.0[1] - p[1]).powi(2)).sqrt();
-                        line(tr("Distance"), if m >= 1000.0 { format!("{:.2} km", m / 1000.0) } else { format!("{m:.0} m") }, TEXT);
                     }
-                    line(tr("Confidence"), loc.map_or_else(|| tr("your pin").to_string(), |l| if l.conf.is_empty() { "-".into() } else { l.conf.clone() }), TEXT);
-                    if let Some(l) = loc {
-                        if !l.notes.is_empty() {
-                            line(tr("Notes"), l.notes.clone(), TEXT);
-                        }
-                        if !l.src.is_empty() {
-                            line(tr("Source"), l.src.clone(), DIM);
-                        }
-                    }
-                    line(tr("Done"), if done { tr("yes").into() } else { tr("no").into() }, if done { ACCENT } else { DIM });
                     y += sz(12.0);
-                    let mine = cat == MY_PINS;
-                    let buttons: [(&str, &str); 5] = [("T", tr("Teleport")), ("V", tr("In vehicle")), ("H", tr("+300 m")), ("M", if done { tr("Not done") } else { tr("Mark done") }), ("Del", if mine { tr("Remove pin") } else { "" })];
-                    for (key, what) in buttons.iter().filter(|b| !b.1.is_empty()) {
+                    for (key, what) in buttons.iter() {
                         cv.rect(lx, y, lw, sz(34.0), 0xff16_2a3a);
                         cv.rect(lx, y, sz(46.0), sz(34.0), ACCENT);
                         text(lx, y, sz(46.0), sz(34.0), &format!("  {key}"), 0xff05_1018, 15.0, true, false);
@@ -1947,6 +2109,101 @@ mod tests {
         load_settings_text(&mut s, "key=0x7b");
         assert_eq!(KEY.load(Ordering::Relaxed), 0x7b);
         KEY.store(before, Ordering::Relaxed);
+    }
+
+    const MARKERS: &str = r#"{"version": 3, "locations": [
+        {"id": "a1", "cat": "event starts", "name": "Car crash: start 1", "x": 100, "y": 100, "z": 3, "conf": "medium", "src": "carcrash 0x1", "hidden": true, "cmd": "/event start carcrash"},
+        {"id": "a2", "cat": "interiors", "name": "Strip club", "x": 200, "y": 300, "z": 9, "hidden": true, "interior": true, "floor": 6.5, "entry": [210, 290, 4]},
+        {"id": "a3", "cat": "interiors", "name": "No door", "x": 400, "y": 400, "z": 12, "hidden": true, "interior": true, "floor": 10},
+        {"id": "a4", "cat": "minigame maps", "name": "Side map", "x": 500, "y": 500, "z": 20, "hidden": true, "interior": true, "floor": 20, "tp": false, "notes": "load it from the menu first"},
+        {"id": "a5", "cat": "landmarks", "name": "Hill", "x": 600, "y": 600, "z": 50, "hidden": true, "cmd": "/tp Hill\nkill"},
+        {"id": "a6", "cat": "shops", "name": "Shop", "x": 700, "y": 700, "z": 5, "cmd": "event start x", "entry": [1, 2]}
+    ]}"#;
+
+    #[test]
+    fn reads_marker_fields() {
+        let v = parse_locations(MARKERS);
+        assert_eq!(v.len(), 6);
+        assert_eq!((v[0].id.as_str(), v[0].cmd.as_str(), v[0].interior, v[0].tp), ("a1", "/event start carcrash", false, true));
+        assert_eq!((v[1].interior, v[1].floor, v[1].entry), (true, Some(6.5), Some([210.0, 290.0, 4.0])));
+        assert_eq!((v[2].floor, v[2].entry), (Some(10.0), None));
+        assert!(!v[3].tp);
+        // a command must be one chat line starting with /
+        assert_eq!(v[4].cmd, "", "two lines are not run");
+        assert_eq!(v[5].cmd, "", "not a chat command");
+        assert_eq!(v[5].entry, None, "an entry needs three numbers");
+        // older files without the new fields read as before
+        let old = parse_locations(r#"{"locations": [{"cat": "a", "name": "b", "x": 1, "y": 2}]}"#);
+        assert_eq!((old[0].id.as_str(), old[0].cmd.as_str(), old[0].interior, old[0].floor, old[0].tp), ("", "", false, None, true));
+    }
+
+    #[test]
+    fn interiors_teleport_to_the_entry_unless_inside() {
+        let v = parse_locations(MARKERS);
+        let p = |i: usize| v[i].p;
+        // a plain pin: where it is, inside or not
+        assert_eq!(tp_target(Some(&v[0]), p(0), false).unwrap().0, [100.0, 100.0, 3.0]);
+        assert_eq!(tp_target(Some(&v[0]), p(0), true).unwrap().0, [100.0, 100.0, 3.0]);
+        // an interior: the entry outside, or its floor inside
+        assert_eq!(tp_target(Some(&v[1]), p(1), false).unwrap().0, [210.0, 290.0, 4.0]);
+        assert_eq!(tp_target(Some(&v[1]), p(1), true).unwrap().0, [200.0, 300.0, 6.5]);
+        // no entry known: inside, and it says so
+        let (to, note) = tp_target(Some(&v[2]), p(2), false).unwrap();
+        assert_eq!(to, [400.0, 400.0, 10.0]);
+        assert!(note.contains("no entry"));
+        // a map that must load first: no teleport, the notes say how
+        assert!(tp_target(Some(&v[3]), p(3), false).unwrap_err().contains("menu"));
+        assert!(tp_target(Some(&v[3]), p(3), true).is_err());
+        // your own pins and the crosshair go where they are
+        assert_eq!(tp_target(None, [1.0, 2.0, 3.0], true).unwrap().0, [1.0, 2.0, 3.0]);
+        // the jobs: I is on foot inside, H goes up over the entry
+        assert!(matches!(tp_job(Some(&v[1]), p(1), "Strip club", 3), Ok(Job::Go(q, _)) if q == [200.0, 300.0, 6.5]));
+        assert!(matches!(tp_job(Some(&v[1]), p(1), "Strip club", 1), Ok(Job::GoCar(q, _)) if q == [210.0, 290.0, 4.0]));
+        assert!(matches!(tp_job(Some(&v[1]), p(1), "Strip club", 2), Ok(Job::Sky(q, n)) if q == [210.0, 290.0, 4.0] && n.contains("entry")));
+    }
+
+    #[test]
+    fn marker_cards_show_the_command_and_run_it_on_x() {
+        let d = data_of(parse_locations(MARKERS), None);
+        let mut s = st_empty();
+        s.player = Some(([100.0, 0.0, 0.0], 0.0));
+        let (rows, keys) = card(&d, &s, 0, true);
+        let row = |l: &str| rows.iter().find(|r| r.0 == l).map(|r| r.1.clone());
+        assert_eq!(row("Command").as_deref(), Some("/event start carcrash"));
+        assert_eq!(row("From you").as_deref(), Some("100 m  ·  N 0\u{b0}  ·  +3 m"));
+        assert!(keys.iter().any(|k| k.0 == "X") && !keys.iter().any(|k| k.0 == "I"));
+        let (rows, keys) = card(&d, &s, 1, true);
+        assert!(rows.iter().any(|r| r.0 == "Interior" && r.1.contains("entry 210, 290, 4")));
+        assert_eq!(keys.iter().map(|k| k.0).collect::<Vec<_>>(), ["T", "I", "V", "H", "M"]);
+        let (_, keys) = card(&d, &s, 3, true);
+        assert!(!keys.iter().any(|k| ["T", "I", "V"].contains(&k.0)), "no teleport to an unloaded map");
+        // X runs the selected marker's command; nothing for a pin without one, and it says so
+        s.sel = Some(0);
+        assert!(matches!(key(&d, &mut s, 0x58, false), Some(Job::Run(c)) if c == "/event start carcrash"));
+        s.sel = Some(2);
+        assert!(key(&d, &mut s, 0x58, false).is_none());
+        assert!(s.toast.as_ref().is_some_and(|t| t.0.contains("no trainer command")));
+        // T on a map that must load first: a toast, no job
+        s.sel = Some(3);
+        s.toast = None;
+        assert!(key(&d, &mut s, 0x54, false).is_none() && s.toast.is_some());
+        // I and T on an interior
+        s.sel = Some(1);
+        assert!(matches!(key(&d, &mut s, 0x49, false), Some(Job::Go(q, _)) if q == [200.0, 300.0, 6.5]));
+        assert!(matches!(key(&d, &mut s, 0x54, false), Some(Job::Go(q, _)) if q == [210.0, 290.0, 4.0]));
+    }
+
+    #[test]
+    fn bearings() {
+        let o = [0.0, 0.0, 0.0];
+        assert_eq!(bearing(o, [0.0, 10.0, 0.0]), (0.0, "N"));
+        assert_eq!(bearing(o, [10.0, 0.0, 0.0]), (90.0, "E"));
+        assert_eq!(bearing(o, [0.0, -10.0, 0.0]), (180.0, "S"));
+        assert_eq!(bearing(o, [-10.0, 0.0, 0.0]), (270.0, "W"));
+        assert_eq!(bearing(o, [10.0, 10.0, 0.0]).1, "NE");
+        assert_eq!(bearing(o, [-1.0, 10.0, 0.0]).1, "N", "354 degrees is still north");
+        assert_eq!(metres(999.0), "999 m");
+        assert_eq!(metres(1234.0), "1.23 km");
     }
 
     #[test]
