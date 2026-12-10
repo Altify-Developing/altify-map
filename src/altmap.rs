@@ -1769,6 +1769,171 @@ mod tests {
         assert_eq!(next_f_key(0, &|_| false), 0x70);
     }
 
+    fn st_empty() -> St {
+        St {
+            loaded: true, mode: Mode::Map, center: [0.0; 2], zoom: 0, follow: false, sel: None, tab: 0, hidden: BTreeSet::new(), layer_row: 0,
+            query: String::new(), results: Vec::new(), res_row: 0, done: BTreeSet::new(), pins: Vec::new(), measure: None, measure3: Vec::new(), player: None, toast: None,
+        }
+    }
+
+    #[test]
+    fn bad_locations_files_do_not_panic() {
+        for t in [
+            "",
+            "   ",
+            "{",
+            "[",
+            r#"{"locations": ["#,
+            r#"{"locations": 5}"#,
+            "nul",
+            r#"{"a":}"#,
+            r#""\u12"#,
+            r#"{"locations": [{"cat": "a", "x": "1", "y": 2}]}"#,
+            "\u{feff}{\"locations\": []}",
+            "-",
+            "1e999",
+            r#"{"locations": [1, "x", null, []]}"#,
+        ] {
+            let (v, _) = parse_locations_report(t);
+            assert!(v.is_empty(), "{t:?}");
+        }
+        assert!(parse_locations_report("").1.is_none(), "an empty file is not an error");
+        assert!(parse_locations_report("{").1.unwrap().contains("JSON"));
+        assert!(parse_locations_report(r#"{"other": []}"#).1.unwrap().contains("locations"));
+        // nested deeper than the reader goes
+        let deep = format!(r#"{{"locations": {}{}}}"#, "[".repeat(100), "]".repeat(100));
+        assert!(parse_locations_report(&deep).0.is_empty());
+        // infinite numbers are skipped, not drawn
+        assert!(parse_locations(r#"{"locations": [{"cat": "a", "x": 1e999, "y": 2}]}"#).is_empty());
+        // escapes, a byte order mark, and a skipped entry reported
+        let t = format!("\u{feff}{}", r#"{"locations": [{"cat": "a\r\n", "name": "xé\/", "x": 1, "y": 2}, {"cat": ""}]}"#);
+        let (v, note) = parse_locations_report(&t);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].cat.as_str(), v[0].name.as_str()), ("a\r\n", "x\u{e9}/"));
+        assert!(note.unwrap().contains("1 of 2"));
+    }
+
+    #[test]
+    fn huge_locations_files_are_capped() {
+        let one = r#"{"cat": "c", "name": "n", "x": 1, "y": 2},"#;
+        let mut t = String::from(r#"{"locations": ["#);
+        for _ in 0..MAX_LOCATIONS + 5 {
+            t += one;
+        }
+        t.pop();
+        t += "]}";
+        let (v, note) = parse_locations_report(&t);
+        assert_eq!(v.len(), MAX_LOCATIONS);
+        assert!(note.unwrap().contains("only the first"));
+    }
+
+    #[test]
+    fn base_pictures_that_lie() {
+        let head = |w: u32, h: u32, box_: [f32; 4]| {
+            let mut b = b"AMB1".to_vec();
+            b.extend(w.to_le_bytes());
+            b.extend(h.to_le_bytes());
+            for v in box_ {
+                b.extend(v.to_le_bytes());
+            }
+            b
+        };
+        // claims 4 G pixels, has none
+        assert!(parse_base(&head(65536, 65536, [0.0, 0.0, 1.0, 1.0])).is_none());
+        assert!(parse_base(&head(u32::MAX, u32::MAX, [0.0, 0.0, 1.0, 1.0])).is_none());
+        assert!(parse_base(&head(0, 5, [0.0, 0.0, 1.0, 1.0])).is_none());
+        let mut ok = head(1, 1, [0.0, 0.0, 1.0, 1.0]);
+        ok.push(9);
+        assert!(parse_base(&ok).is_some());
+        let mut nan = head(1, 1, [f32::NAN, 0.0, 1.0, 1.0]);
+        nan.push(9);
+        assert!(parse_base(&nan).is_none());
+        let mut inf = head(1, 1, [f32::NEG_INFINITY, 0.0, f32::INFINITY, 1.0]);
+        inf.push(9);
+        assert!(parse_base(&inf).is_none());
+        assert!(parse_base(&[]).is_none() && parse_base(b"AMB1").is_none());
+    }
+
+    #[test]
+    fn search_and_pins() {
+        let d = data_of(
+            parse_locations(
+                r#"{"locations": [
+            {"cat": "shops", "name": "Gun Shop", "x": 0, "y": 0},
+            {"cat": "shops", "name": "Clothes", "x": 100, "y": 0},
+            {"cat": "landmarks", "name": "Tower", "x": 5, "y": 5}
+        ]}"#,
+            ),
+            None,
+        );
+        let mut s = st_empty();
+        s.pins.push(([1.0, 1.0, 0.0], "my gun stash".into()));
+        s.query = "gun".into();
+        assert_eq!(search(&d, &s), vec![0, 3]);
+        s.query = "SHOPS".into();
+        assert_eq!(search(&d, &s), vec![0, 1], "categories match too, in any case");
+        s.query.clear();
+        assert!(search(&d, &s).is_empty());
+        // nearest first, hidden layers left out, my pins included
+        assert_eq!(nearest_shown(&d, &s, [0.0, 0.0]), vec![0, 3, 2, 1]);
+        s.hidden.insert("shops".into());
+        assert_eq!(nearest_shown(&d, &s, [0.0, 0.0]), vec![3, 2]);
+        // pin indices past the end give nothing, never a panic
+        assert!(pin(&d, &s, 99).is_none() && pin_ref(&d, &s, usize::MAX).is_none());
+        assert_eq!(pin(&d, &s, 3).unwrap().0, MY_PINS);
+        // done marks are counted per layer
+        s.done.insert(done_key("shops", "Clothes"));
+        let rows = layer_rows(&d, &s);
+        assert_eq!(rows[0], (String::new(), 4, 1));
+        assert!(rows.contains(&("shops".to_string(), 2, 1)));
+        assert!(rows.contains(&(MY_PINS.to_string(), 1, 0)));
+        // the kept copy follows the marks
+        let d = Arc::new(d);
+        let kept = layer_rows_kept(&d, &s);
+        assert_eq!(*kept, rows);
+        s.done.clear();
+        MARKS.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(layer_rows_kept(&d, &s)[0], (String::new(), 4, 0));
+    }
+
+    #[test]
+    fn search_keys_and_layers_keys() {
+        let d = data_of(parse_locations(r#"{"locations": [{"cat": "shops", "name": "Gun Shop", "x": 0, "y": 0}]}"#), None);
+        let mut s = st_empty();
+        s.mode = Mode::Search;
+        for vk in [0x47u16, 0x55, 0x4e] {
+            key(&d, &mut s, vk, true);
+        }
+        assert_eq!(s.query, "gun");
+        assert_eq!(s.results, vec![0]);
+        key(&d, &mut s, 0x0d, false);
+        assert_eq!((s.mode, s.sel), (Mode::Card, Some(0)));
+        // the layers list: a row past the end (the data shrank on reload) is pulled back
+        s.mode = Mode::Layers;
+        s.layer_row = 50;
+        key(&d, &mut s, 0x28, false);
+        assert!(s.layer_row < layer_rows(&d, &s).len());
+        key(&d, &mut s, 0x0d, false);
+    }
+
+    #[test]
+    fn pin_and_settings_files_that_are_wrong() {
+        for l in ["", ",,,", "1,2,3", "a,b,c,d", "inf,1,1,x", "1,2", "1;2;3;x"] {
+            let p = parse_pin(l);
+            assert!(p.is_none() || p.as_ref().is_some_and(|p| p.0.iter().all(|v| v.is_finite())), "{l:?}");
+        }
+        assert_eq!(parse_pin("1,2,3"), Some(([1.0, 2.0, 3.0], "Pin".into())));
+        let mut s = st_empty();
+        let before = KEY.load(Ordering::Relaxed);
+        load_settings_text(&mut s, "key=0x10\nfollow=1\nhidden=a| b ||\n=\nnonsense\nkey=zz");
+        assert_eq!(KEY.load(Ordering::Relaxed), before, "Shift is not a map key");
+        assert!(s.follow);
+        assert_eq!(s.hidden.iter().cloned().collect::<Vec<_>>(), ["a", "b"]);
+        load_settings_text(&mut s, "key=0x7b");
+        assert_eq!(KEY.load(Ordering::Relaxed), 0x7b);
+        KEY.store(before, Ordering::Relaxed);
+    }
+
     #[test]
     fn arrow_and_shapes_stay_inside() {
         let mut cv = Canvas { w: 20, h: 20, px: vec![0; 400] };
