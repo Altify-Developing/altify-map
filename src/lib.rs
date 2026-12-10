@@ -21,7 +21,7 @@ pub mod brand;
 mod shims;
 pub mod ws_api;
 
-pub(crate) use shims::{actions, chat, game, lang, locate, log, luaconsole, menu, scriptthread, spawn, teleports, toggles, tpx, vehx, worldx};
+pub(crate) use shims::{actions, chat, lang, locate, log, luaconsole, menu, scriptthread, spawn, teleports, toggles, tpx, vehx, worldx};
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -77,21 +77,31 @@ unsafe extern "C" fn on_tick(_: *mut c_void) {
     guard("map frame", altmap::frame);
 }
 
+/// Key downs the game got while the map was closed (their key ups go to the game too).
+static LEDGER: KeyLedger = KeyLedger::new();
+static FOCUS: FocusWatch = FocusWatch::new();
+
 unsafe extern "C" fn on_key(_: *mut c_void, vk: u32, down: i32, alt: i32) -> i32 {
-    i32::from(guard("map key", || altmap::on_key(vk as u16, down != 0, alt != 0)))
+    i32::from(guard("map key", || LEDGER.filter(vk, down != 0, || altmap::on_key(vk as u16, down != 0, alt != 0))))
 }
 
 unsafe extern "C" fn on_draw(_: *mut c_void, frame: *mut Frame) -> i32 {
     guard("map draw", || {
         let Some(f) = (unsafe { frame.as_mut() }) else { return 0 };
+        if f.bits.is_null() || f.width <= 0 || f.height <= 0 {
+            return 0;
+        }
         let Some((w, h, px)) = altmap::render(f.client_w, f.client_h) else { return 0 };
-        blit(f, w, h, &px);
-        1
+        i32::from(blit(f, w, h, &px))
     })
 }
 
-/// Copies a w x h picture into the middle of the host's frame.
-fn blit(f: &mut Frame, w: i32, h: i32, px: &[u32]) {
+/// Copies a w x h picture into the middle of the host's frame; false (nothing drawn) when the
+/// frame or the picture is not what it says.
+fn blit(f: &mut Frame, w: i32, h: i32, px: &[u32]) -> bool {
+    if f.bits.is_null() || f.width <= 0 || f.height <= 0 || w <= 0 || h <= 0 || px.len() < w as usize * h as usize {
+        return false;
+    }
     let (x0, y0) = ((f.width - w) / 2, (f.height - h) / 2);
     let dst = unsafe { std::slice::from_raw_parts_mut(f.bits, (f.width * f.height) as usize) };
     for y in 0..h {
@@ -107,6 +117,7 @@ fn blit(f: &mut Frame, w: i32, h: i32, px: &[u32]) {
         let d = (ty * f.width + x0 + sx0) as usize;
         dst[d..d + s.len()].copy_from_slice(&px[s]);
     }
+    true
 }
 
 unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_void) -> i32 {
@@ -114,6 +125,7 @@ unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_
     guard("map verb", || {
         let (verb, rest) = line.trim().split_once(char::is_whitespace).map_or((line.trim(), ""), |(v, r)| (v, r.trim()));
         let out = match verb.to_ascii_lowercase().as_str() {
+            "map" if rest.eq_ignore_ascii_case("reload") => altmap::reload(),
             "map" => altmap::toggle(),
             "mapkey" => {
                 match rest {
@@ -132,7 +144,7 @@ unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const PluginInfo {
-    if !install(api) {
+    if !install(api, "Altify M.A.P") {
         return std::ptr::null();
     }
     let Some(h) = host() else { return std::ptr::null() };
@@ -140,12 +152,21 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     h.on_tick(on_tick, std::ptr::null_mut());
     h.on_key(on_key, std::ptr::null_mut());
     h.on_overlay(on_draw, std::ptr::null_mut());
-    h.add_verb("map", VERB_CHAT | VERB_DEVCMD, "open or close Altify M.A.P", on_verb, std::ptr::null_mut());
+    h.add_verb("map", VERB_CHAT | VERB_DEVCMD, "open or close Altify M.A.P; reload: read locations.json again", on_verb, std::ptr::null_mut());
     h.add_verb("mapkey", VERB_CHAT | VERB_DEVCMD, "next | off: the Altify M.A.P key", on_verb, std::ptr::null_mut());
     guard("map load", altmap::load);
     h.claim_key(u32::from(altmap::open_key()));
     *WORKER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::thread::spawn(|| {
+        // the locations are read here, not on the overlay thread at the first picture
+        guard("map data", altmap::preload);
         while nap(Duration::from_millis(50)) {
+            if let Some(h) = host()
+                && FOCUS.lost(h.ui_state())
+            {
+                // key ups are not seen while another window has the keyboard
+                LEDGER.clear();
+                altmap::let_go();
+            }
             guard("map tick", || altmap::tick(&locate::GAME));
         }
     }));
@@ -191,15 +212,24 @@ mod tests {
     fn blit_centres_and_clips() {
         let mut bits = vec![0u32; 16];
         let mut f = Frame { hdc: std::ptr::null_mut(), bits: bits.as_mut_ptr(), width: 4, height: 4, client_w: 4, client_h: 4 };
-        blit(&mut f, 2, 2, &[1, 2, 3, 4]);
+        assert!(blit(&mut f, 2, 2, &[1, 2, 3, 4]));
         assert_eq!(bits, [0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0]);
+        // a picture shorter than it says, a picture larger than the frame, a null frame
+        assert!(!blit(&mut f, 2, 2, &[1, 2, 3]));
+        let mut small = vec![0u32; 4];
+        let mut g = Frame { hdc: std::ptr::null_mut(), bits: small.as_mut_ptr(), width: 2, height: 2, client_w: 2, client_h: 2 };
+        assert!(blit(&mut g, 4, 4, &(0..16).collect::<Vec<u32>>()));
+        assert_eq!(small, [5, 6, 9, 10]);
+        let mut null = Frame { hdc: std::ptr::null_mut(), bits: std::ptr::null_mut(), width: 4, height: 4, client_w: 4, client_h: 4 };
+        assert!(!blit(&mut null, 2, 2, &[1, 2, 3, 4]));
+        assert_eq!(unsafe { on_draw(std::ptr::null_mut(), &mut null) }, 0);
     }
 
     #[test]
     fn shims_without_a_host() {
         assert_eq!(lang::tr("Layers"), "Layers");
         assert!(scriptthread::call(|| 1).is_none());
-        assert!(game::player_ped(&locate::GAME).is_err());
+        assert!(shims::game::player_ped(&locate::GAME).is_err());
         assert!(!menu::taken(0x71));
     }
 }

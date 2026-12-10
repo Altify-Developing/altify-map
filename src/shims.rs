@@ -27,37 +27,64 @@ pub mod log {
 pub mod lang {
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
-    /// Translations leaked once each, so the map code keeps its `&'static str`; bounded by the
-    /// map's few dozen strings per language.
-    static CACHE: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
+    /// The host is asked again after this long (the menu language may change while playing).
+    const FRESH: Duration = Duration::from_secs(2);
 
+    struct Tr {
+        at: Option<Instant>,
+        /// English -> shown, for the current language.
+        by_src: HashMap<&'static str, &'static str>,
+        /// Translations leaked once each, so the map code keeps its `&'static str`; bounded by
+        /// the map's few dozen strings per language.
+        leaked: HashMap<String, &'static str>,
+    }
+
+    static CACHE: Mutex<Option<Tr>> = Mutex::new(None);
+
+    /// The menu language's text for an English string. Kept for a moment: the pictures ask for
+    /// dozens of strings on every paint, and each question is a call into the host.
     pub fn tr(s: &'static str) -> &'static str {
         let Some(h) = super::host() else { return s };
-        let t = h.tr(s);
-        if t == s {
-            return s;
+        {
+            let mut c = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            let t = c.get_or_insert_with(|| Tr { at: None, by_src: HashMap::new(), leaked: HashMap::new() });
+            if t.at.is_none_or(|a| a.elapsed() > FRESH) {
+                t.by_src.clear();
+                t.at = Some(Instant::now());
+            }
+            if let Some(v) = t.by_src.get(s) {
+                return v;
+            }
         }
+        // no lock of ours held while the host answers
+        let shown = h.tr(s);
         let mut c = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        *c.get_or_insert_with(HashMap::new).entry(t).or_insert_with_key(|t| Box::leak(t.clone().into_boxed_str()))
+        let t = c.get_or_insert_with(|| Tr { at: Some(Instant::now()), by_src: HashMap::new(), leaked: HashMap::new() });
+        let v: &'static str = if shown == s { s } else { *t.leaked.entry(shown).or_insert_with_key(|t| Box::leak(t.clone().into_boxed_str())) };
+        t.by_src.insert(s, v);
+        v
     }
 
     pub fn font(default: &'static str) -> &'static str {
-        static FONT: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
+        static FONT: Mutex<Option<(Instant, String, &'static str)>> = Mutex::new(None);
         let Some(h) = super::host() else { return default };
+        if let Some((at, _, leaked)) = FONT.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            && at.elapsed() <= FRESH
+        {
+            return leaked;
+        }
         let f = h.font();
-        if f.is_empty() {
-            return default;
-        }
         let mut cur = FONT.lock().unwrap_or_else(|p| p.into_inner());
-        match cur.as_ref() {
-            Some((name, leaked)) if *name == f => leaked,
-            _ => {
-                let leaked: &'static str = Box::leak(f.clone().into_boxed_str());
-                *cur = Some((f, leaked));
-                leaked
-            }
-        }
+        let leaked: &'static str = match cur.as_ref() {
+            _ if f.is_empty() => default,
+            Some((_, name, leaked)) if *name == f => leaked,
+            // one leak per font change (a language switch)
+            _ => Box::leak(f.clone().into_boxed_str()),
+        };
+        *cur = Some((Instant::now(), f, leaked));
+        leaked
     }
 }
 
@@ -169,7 +196,38 @@ pub mod scriptthread {
 
     /// Script thread only (the plugin's tick, or a job run from it).
     pub fn native(id: u64, args: &[u64]) -> Option<[u64; 4]> {
+        #[cfg(test)]
+        if let Some(r) = mock::call(id, args) {
+            return r;
+        }
         super::host()?.native(id, args).ok()
+    }
+
+    /// Tests: natives answered and recorded on this thread, so the map mode's camera and hold
+    /// can be checked without a game.
+    #[cfg(test)]
+    pub mod mock {
+        use std::cell::RefCell;
+        type Answer = fn(u64, &[u64]) -> Option<[u64; 4]>;
+        thread_local! {
+            static ON: RefCell<Option<Answer>> = const { RefCell::new(None) };
+            static CALLS: RefCell<Vec<(u64, Vec<u64>)>> = const { RefCell::new(Vec::new()) };
+        }
+        pub fn on(answer: Answer) {
+            ON.with(|o| *o.borrow_mut() = Some(answer));
+            take();
+        }
+        pub fn off() {
+            ON.with(|o| *o.borrow_mut() = None);
+        }
+        pub fn take() -> Vec<(u64, Vec<u64>)> {
+            CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+        }
+        pub(super) fn call(id: u64, args: &[u64]) -> Option<Option<[u64; 4]>> {
+            let f = ON.with(|o| *o.borrow())?;
+            CALLS.with(|c| c.borrow_mut().push((id, args.to_vec())));
+            Some(f(id, args))
+        }
     }
 
     pub fn on_script_thread() -> bool {

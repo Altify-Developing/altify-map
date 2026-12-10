@@ -150,28 +150,86 @@ fn data_of(locs: Vec<Loc>, base: Option<Base>) -> Data {
 
 static DATA: Mutex<Option<Arc<Data>>> = Mutex::new(None);
 
+/// locations.json larger than this is not read (the map says so and works without it).
+const MAX_LOCATIONS_FILE: u64 = 32 << 20;
+/// Entries read from it at most.
+const MAX_LOCATIONS: usize = 200_000;
+/// altmap-base.bin: 8192 x 8192 land plus the header.
+const MAX_BASE_FILE: u64 = (8192 * 8192 + 28) as u64;
+/// The map's own small files (pins, done marks, settings).
+const MAX_SMALL_FILE: u64 = 4 << 20;
+
 fn data() -> Arc<Data> {
     let mut d = DATA.lock().unwrap_or_else(|p| p.into_inner());
-    d.get_or_insert_with(|| {
-        let text = crate::log::beside("locations.json").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        let locs = parse_locations(&text);
-        let base = crate::log::beside("altmap-base.bin").and_then(|p| std::fs::read(p).ok()).and_then(|b| parse_base(&b));
-        let d = data_of(locs, base);
-        log!("altmap: {} locations in {} categories ({} Altify marker layers), base map {}", d.locs.len(), d.cats.len(), d.hidden_cats.len(), d.base.as_ref().map_or("missing".into(), |b| format!("{}x{}", b.w, b.h)));
-        Arc::new(d)
-    })
-    .clone()
+    d.get_or_insert_with(|| Arc::new(load_data())).clone()
+}
+
+/// Reads the locations at plugin start on the map's worker, so the first picture does not.
+pub fn preload() {
+    let _ = data();
+}
+
+/// chat `/map reload`: reads locations.json and altmap-base.bin again.
+pub fn reload() -> String {
+    *DATA.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    LAND_AT.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    MARKS.fetch_add(1, Ordering::Relaxed);
+    let d = data();
+    bump();
+    format!("Altify M.A.P: {} locations in {} categories, base map {}", d.locs.len(), d.cats.len(), d.base.as_ref().map_or("missing".into(), |b| format!("{}x{}", b.w, b.h)))
+}
+
+fn load_data() -> Data {
+    let text = match crate::log::beside("locations.json").map(|p| crate::ws_api::read_capped(&p, MAX_LOCATIONS_FILE)) {
+        Some(Ok(Some(t))) => t,
+        Some(Ok(None)) => {
+            log!("altmap: no locations.json in the data folder (the map shows no pins; see the README)");
+            String::new()
+        }
+        Some(Err(e)) => {
+            log!("altmap: locations.json not read: {e}");
+            String::new()
+        }
+        None => String::new(),
+    };
+    let (locs, note) = parse_locations_report(&text);
+    if let Some(n) = note {
+        log!("altmap: locations.json: {n}");
+    }
+    let base = crate::log::beside("altmap-base.bin").and_then(|p| match std::fs::metadata(&p) {
+        Ok(m) if m.len() > MAX_BASE_FILE => {
+            log!("altmap: altmap-base.bin is {} bytes, more than {MAX_BASE_FILE}: not read", m.len());
+            None
+        }
+        Ok(_) => {
+            let b = parse_base(&std::fs::read(&p).ok()?);
+            if b.is_none() {
+                log!("altmap: altmap-base.bin is not an AMB1 picture: not used");
+            }
+            b
+        }
+        Err(_) => None,
+    });
+    let d = data_of(locs, base);
+    log!("altmap: {} locations in {} categories ({} Altify marker layers), base map {}", d.locs.len(), d.cats.len(), d.hidden_cats.len(), d.base.as_ref().map_or("missing".into(), |b| format!("{}x{}", b.w, b.h)));
+    d
 }
 
 fn parse_base(b: &[u8]) -> Option<Base> {
     if b.len() < 28 || &b[..4] != b"AMB1" {
         return None;
     }
-    let u = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-    let f = |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let u = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+    let f = |i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let (w, h) = (u(4), u(8));
-    let px = b.get(28..28 + w.checked_mul(h)?)?.to_vec();
-    (w > 0 && h > 0 && f(20) > f(12) && f(24) > f(16)).then(|| Base { w, h, min: [f(12), f(16)], max: [f(20), f(24)], px })
+    let n = w.checked_mul(h)?;
+    if n == 0 || n as u64 > MAX_BASE_FILE {
+        return None;
+    }
+    let px = b.get(28..28usize.checked_add(n)?)?.to_vec();
+    let (min, max) = ([f(12), f(16)], [f(20), f(24)]);
+    let sane = min.iter().chain(&max).all(|v| v.is_finite()) && max[0] > min[0] && max[1] > min[1];
+    sane.then(|| Base { w, h, min, max, px })
 }
 
 /// Categories in file order (Teleport > Nearest of, chat /tpnear).
@@ -280,6 +338,9 @@ impl Rd<'_> {
                             match e {
                                 b'n' => out.push(b'\n'),
                                 b't' => out.push(b'\t'),
+                                b'r' => out.push(b'\r'),
+                                b'b' => out.push(8),
+                                b'f' => out.push(12),
                                 b'u' => {
                                     let hex = std::str::from_utf8(self.s.get(self.i..self.i + 4)?).ok()?;
                                     self.i += 4;
@@ -312,10 +373,23 @@ impl Rd<'_> {
 }
 
 fn parse_locations(text: &str) -> Vec<Loc> {
-    let Some(J::Obj(top)) = (Rd { s: text.as_bytes(), i: 0 }).val(0) else { return Vec::new() };
-    let Some((_, J::Arr(items))) = top.into_iter().find(|(k, _)| k == "locations") else { return Vec::new() };
+    parse_locations_report(text).0
+}
+
+/// The locations, and what was wrong with the file if anything (for the log).
+fn parse_locations_report(text: &str) -> (Vec<Loc>, Option<String>) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim().is_empty() {
+        return (Vec::new(), None);
+    }
+    let Some(J::Obj(top)) = (Rd { s: text.as_bytes(), i: 0 }).val(0) else { return (Vec::new(), Some("not readable JSON (or nested deeper than 32): no pins".into())) };
+    let Some((_, J::Arr(items))) = top.into_iter().find(|(k, _)| k == "locations") else { return (Vec::new(), Some("no \"locations\" array: no pins".into())) };
+    let total = items.len();
     let mut out = Vec::new();
     for it in items {
+        if out.len() >= MAX_LOCATIONS {
+            break;
+        }
         let J::Obj(f) = it else { continue };
         let s = |k: &str| f.iter().find(|(n, _)| n == k).and_then(|(_, v)| if let J::Str(s) = v { Some(s.clone()) } else { None }).unwrap_or_default();
         let n = |k: &str| f.iter().find(|(n, _)| n == k).and_then(|(_, v)| if let J::Num(x) = v { Some(*x as f32) } else { None });
@@ -327,7 +401,14 @@ fn parse_locations(text: &str) -> Vec<Loc> {
         let hidden = f.iter().any(|(k, v)| k == "hidden" && *v == J::Lit(true));
         out.push(Loc { cat, name: s("name"), p: [x, y, n("z").filter(|z| z.is_finite()).unwrap_or(0.0)], conf: s("conf"), notes: s("notes"), src: s("src"), hidden });
     }
-    out
+    let note = if total > MAX_LOCATIONS && out.len() >= MAX_LOCATIONS {
+        Some(format!("{total} entries, only the first {MAX_LOCATIONS} read"))
+    } else if out.len() < total {
+        Some(format!("{} of {total} entries skipped (no category, or no finite x and y)", total - out.len()))
+    } else {
+        None
+    };
+    (out, note)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -396,11 +477,20 @@ const GROUP: &str = "\u{1}altify markers";
 
 /// (category, name, position) of a pin index.
 fn pin(d: &Data, s: &St, i: usize) -> Option<(String, String, [f32; 3])> {
+    pin_ref(d, s, i).map(|(c, n, p)| (c.to_string(), n.to_string(), p))
+}
+
+/// `pin` without copies, for the loops over every pin (the pictures are painted often).
+fn pin_ref<'a>(d: &'a Data, s: &'a St, i: usize) -> Option<(&'a str, &'a str, [f32; 3])> {
     match d.locs.get(i) {
-        Some(l) => Some((l.cat.clone(), l.name.clone(), l.p)),
-        None => s.pins.get(i - d.locs.len()).map(|(p, n)| (MY_PINS.to_string(), n.clone(), *p)),
+        Some(l) => Some((l.cat.as_str(), l.name.as_str(), l.p)),
+        None => s.pins.get(i.checked_sub(d.locs.len())?).map(|(p, n)| (MY_PINS, n.as_str(), *p)),
     }
 }
+
+/// Bumped whenever pins or done marks change (or the data is read again): the layer counts the
+/// pictures show are kept until then.
+static MARKS: AtomicU64 = AtomicU64::new(1);
 
 fn done_key(cat: &str, name: &str) -> String {
     format!("{cat}|{name}")
@@ -411,10 +501,18 @@ fn load_saved(s: &mut St) {
         return;
     }
     s.loaded = true;
-    let read = |f: &str| crate::log::beside(f).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let read = |f: &str| match crate::log::beside(f).map(|p| crate::ws_api::read_capped(&p, MAX_SMALL_FILE)) {
+        Some(Ok(t)) => t.unwrap_or_default(),
+        Some(Err(e)) => {
+            log!("altmap: {f} not read: {e}");
+            String::new()
+        }
+        None => String::new(),
+    };
     s.done = read("altmap-done.txt").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
     s.pins = read("altmap-pins.txt").lines().filter(|l| !l.starts_with('#')).filter_map(parse_pin).collect();
     load_settings_text(s, &read("altmap.txt"));
+    MARKS.fetch_add(1, Ordering::Relaxed);
     if s.center == [0.0, 0.0]
         && let Some(b) = &data().base
     {
@@ -434,7 +532,10 @@ fn load_settings_text(s: &mut St, text: &str) {
         let Some((k, v)) = l.split_once('=') else { continue };
         match k.trim() {
             "key" => {
-                if let Ok(k) = u16::from_str_radix(v.trim().trim_start_matches("0x"), 16) {
+                // F1..F12 or 0 (off): anything else would open the map on an ordinary key
+                if let Ok(k) = u16::from_str_radix(v.trim().trim_start_matches("0x"), 16)
+                    && (k == 0 || (0x70..=0x7b).contains(&k))
+                {
                     KEY.store(k, Ordering::Relaxed);
                 }
             }
@@ -480,6 +581,7 @@ fn save_settings_of(s: &St) {
 }
 
 fn save_done(s: &St) {
+    MARKS.fetch_add(1, Ordering::Relaxed);
     let mut t = String::from("# Altify M.A.P: pins marked done (category|name)\n");
     for k in &s.done {
         t += k;
@@ -491,6 +593,7 @@ fn save_done(s: &St) {
 }
 
 fn save_pins(s: &St) {
+    MARKS.fetch_add(1, Ordering::Relaxed);
     let mut t = String::from("# Altify M.A.P: your pins (x,y,z,name)\n");
     for (p, n) in &s.pins {
         t += &format!("{:.2},{:.2},{:.2},{}\n", p[0], p[1], p[2], n.replace(['\n', '\r'], " "));
@@ -503,6 +606,9 @@ fn save_pins(s: &St) {
 /// Open or close (menu row, chat /map, devcmd map).
 pub fn toggle() -> String {
     let now = !OPEN.load(Ordering::Relaxed);
+    if now && crate::luaconsole::is_open() {
+        return tr("Altify M.A.P: close the other overlay (the Lua console) first").into();
+    }
     OPEN.store(now, Ordering::Relaxed);
     if now {
         let mut s = st();
@@ -523,7 +629,8 @@ pub fn on_key(vk: u16, down: bool, alt: bool) -> bool {
         SHIFT.store(down, Ordering::Relaxed);
     }
     if !OPEN.load(Ordering::Relaxed) {
-        if down && !alt && Some(vk) == active_key() && !crate::menu::is_open() && !crate::chat::typing() && !crate::luaconsole::is_open() {
+        // the cheap test first: the host is asked only about the map's own key
+        if down && !alt && vk == KEY.load(Ordering::Relaxed) && Some(vk) == active_key() && !crate::menu::is_open() && !crate::chat::typing() && !crate::luaconsole::is_open() {
             OPEN.store(true, Ordering::Relaxed);
             if let Ok(mut q) = KEYS.try_lock() {
                 q.push_back((0, true));
@@ -541,6 +648,12 @@ pub fn on_key(vk: u16, down: bool, alt: bool) -> bool {
         q.push_back((vk, SHIFT.load(Ordering::Relaxed)));
     }
     true
+}
+
+/// The game lost focus: key ups are not seen, so nothing counts as held any more.
+pub fn let_go() {
+    SHIFT.store(false, Ordering::Relaxed);
+    view3d::clear_held();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -602,10 +715,14 @@ fn sample_player(g: &Game) {
         }
         *l = Some(std::time::Instant::now());
     }
-    let Ok(ped) = crate::game::player_ped(g) else { return };
-    let Some(p) = crate::game::world_position(ped) else { return };
-    let e = crate::vehx::my_vehicle(g).unwrap_or(ped);
-    let h = crate::scriptthread::entity_cmd(g.base, e, 0x91D0_AAF8_3DCF_226A, &[]).map_or(0.0, |r| f32::from_bits(r[0] as u32));
+    // one question to the host (each may wait a frame on the script thread)
+    let Some(me) = crate::ws_api::host().and_then(|h| h.player()).filter(|m| m.ped != 0) else { return };
+    let p = me.pos;
+    if !p.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let e = if me.vehicle != 0 { me.vehicle } else { me.ped };
+    let h = crate::scriptthread::entity_cmd(g.base, e, 0x91D0_AAF8_3DCF_226A, &[]).map(|r| f32::from_bits(r[0] as u32)).filter(|h| h.is_finite()).unwrap_or(0.0);
     let mut s = st();
     let moved = s.player.is_none_or(|(q, qh)| (q[0] - p[0]).abs() + (q[1] - p[1]).abs() > 0.75 || (qh - h).abs() > 3.0);
     if moved {
@@ -695,7 +812,7 @@ fn visible_cat(s: &St, cat: &str) -> bool {
 /// Pins shown now, nearest the view centre first.
 fn nearest_shown(d: &Data, s: &St, at: [f32; 2]) -> Vec<usize> {
     let mut v: Vec<(f32, usize)> = (0..d.locs.len() + s.pins.len())
-        .filter_map(|i| pin(d, s, i).filter(|(c, ..)| visible_cat(s, c)).map(|(_, _, p)| (dist2(p, at), i)))
+        .filter_map(|i| pin_ref(d, s, i).filter(|(c, ..)| visible_cat(s, c)).map(|(_, _, p)| (dist2(p, at), i)))
         .collect();
     v.sort_by(|a, b| a.0.total_cmp(&b.0));
     v.into_iter().map(|x| x.1).take(40).collect()
@@ -707,7 +824,7 @@ fn search(d: &Data, s: &St) -> Vec<usize> {
         return Vec::new();
     }
     (0..d.locs.len() + s.pins.len())
-        .filter(|&i| pin(d, s, i).is_some_and(|(c, n, _)| n.to_lowercase().contains(&q) || c.to_lowercase().contains(&q)))
+        .filter(|&i| pin_ref(d, s, i).is_some_and(|(c, n, _)| n.to_lowercase().contains(&q) || c.to_lowercase().contains(&q)))
         .take(300)
         .collect()
 }
@@ -728,6 +845,23 @@ fn layer_rows(d: &Data, s: &St) -> Vec<(String, usize, usize)> {
         v.push((c, names.len(), done));
     }
     v
+}
+
+/// `layer_rows`, kept until the data, the pins or the done marks change (the pictures show it on
+/// every paint; counting walks every location).
+fn layer_rows_kept(d: &Arc<Data>, s: &St) -> Arc<Vec<(String, usize, usize)>> {
+    type Kept = Option<(usize, u64, Arc<Vec<(String, usize, usize)>>)>;
+    static KEPT: Mutex<Kept> = Mutex::new(None);
+    let key = (Arc::as_ptr(d) as usize, MARKS.load(Ordering::Relaxed));
+    let mut k = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((p, m, rows)) = k.as_ref()
+        && (*p, *m) == key
+    {
+        return rows.clone();
+    }
+    let rows = Arc::new(layer_rows(d, s));
+    *k = Some((key.0, key.1, rows.clone()));
+    rows
 }
 
 const MIN_ZOOM: i32 = -2;
@@ -772,6 +906,7 @@ fn key(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
         }
         Mode::Layers => {
             let rows = layer_rows(d, s);
+            s.layer_row = s.layer_row.min(rows.len() - 1);
             match vk {
                 0x1b | 0x4c => s.mode = Mode::Map,
                 0x26 | 0x57 => s.layer_row = s.layer_row.saturating_sub(1),
@@ -950,8 +1085,8 @@ fn key3d(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
             let Some(c) = cam else { return None };
             let mut v: Vec<(f32, usize)> = (0..d.locs.len() + s.pins.len())
                 .filter_map(|i| {
-                    let (cat, _, p) = pin(d, s, i)?;
-                    if !visible_cat(s, &cat) {
+                    let (cat, _, p) = pin_ref(d, s, i)?;
+                    if !visible_cat(s, cat) {
                         return None;
                     }
                     let q = view3d::project_now(&c, p)?;
@@ -1080,6 +1215,7 @@ fn scale_of(d: &Data, zoom: i32, area: i32) -> f32 {
 
 /// The land at one zoom: (size in px, pixels), kept while it is at most this big.
 const KEEP_SIDE: usize = 2600;
+const KEEP_PIXELS: usize = 16 << 20;
 static LAND_AT: Mutex<Vec<(i32, i32, Arc<Vec<u32>>)>> = Mutex::new(Vec::new());
 
 fn shade(v: f32) -> u32 {
@@ -1123,7 +1259,8 @@ fn land_at(b: &Base, zoom: i32, side: i32) -> Option<Arc<Vec<u32>>> {
     let px = Arc::new(px);
     kept.retain(|k| k.0 != zoom);
     kept.push((zoom, side, px.clone()));
-    if kept.len() > 4 {
+    // at most 4 zooms and 16 M pixels (64 MB) kept; the newest always stays
+    while kept.len() > 4 || (kept.len() > 1 && kept.iter().map(|k| k.2.len()).sum::<usize>() > KEEP_PIXELS) {
         kept.remove(0);
     }
     Some(px)
@@ -1239,8 +1376,18 @@ fn draw_texts(cv: &mut Canvas, texts: &[Text]) {
             let old = SelectObject(dc, bmp);
             SetBkMode(dc, TRANSPARENT as i32);
             let face = wide(crate::lang::font("Segoe UI"));
+            // one font per size and weight (a paint has dozens of texts in a few sizes)
+            let mut fonts: Vec<((i32, bool), HFONT)> = Vec::new();
             for t in texts {
-                let font = CreateFontW(-(t.size as i32), 0, 0, 0, if t.bold { 700 } else { 500 }, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
+                let fk = (t.size as i32, t.bold);
+                let font = match fonts.iter().find(|f| f.0 == fk) {
+                    Some(f) => f.1,
+                    None => {
+                        let f = CreateFontW(-fk.0, 0, 0, 0, if t.bold { 700 } else { 500 }, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
+                        fonts.push((fk, f));
+                        f
+                    }
+                };
                 let of = SelectObject(dc, font);
                 // COLORREF is 0x00BBGGRR
                 SetTextColor(dc, (t.c & 0xff) << 16 | (t.c & 0xff00) | (t.c >> 16 & 0xff));
@@ -1248,7 +1395,9 @@ fn draw_texts(cv: &mut Canvas, texts: &[Text]) {
                 let mut r = RECT { left: t.x, top: t.y, right: t.x + t.w, bottom: t.y + t.h };
                 DrawTextW(dc, s.as_ptr(), (s.len() - 1) as i32, &mut r, if t.right { DT_RIGHT } else { DT_LEFT } | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
                 SelectObject(dc, of);
-                DeleteObject(font);
+            }
+            for (_, f) in fonts {
+                DeleteObject(f);
             }
             GdiFlush();
             let n = cv.px.len();
@@ -1352,22 +1501,22 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
     let inside = |q: [f32; 2]| q[0] >= mx as f32 && q[1] >= my as f32 && q[0] < (mx + mw) as f32 && q[1] < (my + mh) as f32;
     let r = sz(if s.zoom >= 6 { 6.0 } else { 4.0 }).max(2);
     for i in 0..d.locs.len() + s.pins.len() {
-        let Some((cat, name, p)) = pin(&d, &s, i) else { continue };
-        if !visible_cat(&s, &cat) || Some(i) == s.sel {
+        let Some((cat, name, p)) = pin_ref(&d, &s, i) else { continue };
+        if !visible_cat(&s, cat) || Some(i) == s.sel {
             continue;
         }
         let q = to_px([p[0], p[1]]);
         if !inside(q) {
             continue;
         }
-        let (col, kind) = style(&cat);
-        let done = s.done.contains(&done_key(&cat, &name));
+        let (col, kind) = style(cat);
+        let done = s.done.contains(&done_key(cat, name));
         cv.shape(q[0] as i32, q[1] as i32, r + 1, kind, 0xff05_0a12);
         cv.shape(q[0] as i32, q[1] as i32, r, kind, if done { 0xff4a_5260 } else { col });
         let lx = q[0] as i32 + r + 4;
         let room = (mx + mw - lx).min(sz(240.0));
         if s.zoom >= if cat == "mission-spots" { 14 } else { 11 } && room > sz(40.0) {
-            text(lx, q[1] as i32 - sz(9.0), room, sz(18.0), &name, if done { DIM } else { TEXT }, 13.0, false, false);
+            text(lx, q[1] as i32 - sz(9.0), room, sz(18.0), name, if done { DIM } else { TEXT }, 13.0, false, false);
         }
     }
     // measuring line
@@ -1439,7 +1588,7 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
         match s.mode {
             Mode::Layers => {
                 text(lx, py0 + sz(10.0), lw, sz(30.0), tr("Layers"), ACCENT, 20.0, true, false);
-                let rows = layer_rows(&d, &s);
+                let rows = layer_rows_kept(&d, &s);
                 let first = s.layer_row.saturating_sub(14);
                 for (n, (cat, count, done)) in rows.iter().enumerate().skip(first).take(22) {
                     let y = py0 + sz(48.0) + (n - first) as i32 * row;
@@ -1534,10 +1683,10 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
     }
     // per-layer progress (bottom left, only layers with something done)
     let mut y = h - foot - sz(10.0);
-    for (cat, count, done) in layer_rows(&d, &s).into_iter().skip(1).filter(|r| r.2 > 0).take(6) {
+    for (cat, count, done) in layer_rows_kept(&d, &s).iter().skip(1).filter(|r| r.2 > 0).take(6) {
         y -= sz(24.0);
         cv.rect(sz(12.0), y, sz(250.0), sz(22.0), 0xcc0a_1220);
-        let (col, kind) = style(&cat);
+        let (col, kind) = style(cat);
         cv.shape(sz(24.0), y + sz(11.0), sz(5.0), kind, col);
         text(sz(36.0), y, sz(220.0), sz(22.0), &format!("{cat}  {done}/{count}"), TEXT, 13.0, false, false);
     }

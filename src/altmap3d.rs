@@ -902,19 +902,19 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
     // pins
     let mut sel_at: Option<[f32; 2]> = None;
     if let Some(c) = cam {
-        struct P {
+        struct P<'a> {
             i: usize,
             q: [f32; 2],
             depth: f32,
-            cat: String,
-            name: String,
+            cat: &'a str,
+            name: &'a str,
             done: bool,
             hidden: bool,
         }
         let mut shown: Vec<P> = Vec::new();
         for i in 0..d.locs.len() + s.pins.len() {
-            let Some((cat, name, p)) = pin(&d, &s, i) else { continue };
-            if !visible_cat(&s, &cat) {
+            let Some((cat, name, p)) = pin_ref(&d, &s, i) else { continue };
+            if !visible_cat(&s, cat) {
                 continue;
             }
             let Some(q) = project(&c, flip, fov_h, aspect, p) else { continue };
@@ -922,8 +922,8 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
             if qx < -20.0 || qy < -20.0 || qx > w as f32 + 20.0 || qy > h as f32 + 20.0 || q[2] > 9000.0 {
                 continue;
             }
-            let done = s.done.contains(&done_key(&cat, &name));
-            let hidden = d.hidden_cats.contains(&cat);
+            let done = s.done.contains(&done_key(cat, name));
+            let hidden = d.hidden_cats.contains(cat);
             if Some(i) == s.sel {
                 sel_at = Some([qx, qy]);
             }
@@ -948,7 +948,7 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
                 cx += far[j].q[0];
                 cy += far[j].q[1];
                 dep = dep.min(far[j].depth);
-                *by_cat.entry(far[j].cat.as_str()).or_default() += 1;
+                *by_cat.entry(far[j].cat).or_default() += 1;
             }
             let (cx, cy) = (cx / g.len() as f32, cy / g.len() as f32);
             let top = by_cat.iter().max_by_key(|e| *e.1).map_or("", |e| *e.0);
@@ -963,7 +963,7 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
         let mut labels: Vec<(f32, usize)> = singles.iter().enumerate().filter(|(_, p)| p.depth < 1200.0).map(|(n, p)| (p.depth, n)).collect();
         labels.sort_by(|a, b| a.0.total_cmp(&b.0));
         for p in &singles {
-            let (col, kind) = style(&p.cat);
+            let (col, kind) = style(p.cat);
             let r = radius(p.depth);
             let sp = icon(col, if p.hidden { 4 } else { kind }, r, p.done);
             blit(b.px, w, h, p.q[0] as i32, p.q[1] as i32, &sp, fade(p.depth));
@@ -1042,7 +1042,7 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
     let (lx, lw, row) = (lx0 + sz(14.0), left_w - sz(24.0), sz(26.0));
     text(lx, ly0 + sz(6.0), lw, sz(28.0), tr("Layers"), brand::TEAL, 18.0, true, false);
     text(lx, ly0 + sz(6.0), lw, sz(28.0), if s.mode == Mode::Layers { tr("Enter show / hide") } else { tr("L to edit") }, brand::DIM, 12.0, false, true);
-    let rows = layer_rows(&d, &s);
+    let rows = layer_rows_kept(&d, &s);
     let fits = ((lh - sz(48.0)) / row).max(1) as usize;
     let first = s.layer_row.saturating_sub(fits.saturating_sub(3)).min(rows.len().saturating_sub(fits));
     for (n, (cat, count, done)) in rows.iter().enumerate().skip(first).take(fits) {
@@ -1229,6 +1229,195 @@ mod tests {
         let down = cam(0.0, -89.5);
         let north = project(&down, false, false, 1.0, [0.0, 10.0, -100.0]).unwrap();
         assert!(north[1] < 0.5);
+    }
+
+    #[test]
+    fn a_camera_looking_at_a_point_has_it_in_the_middle() {
+        for flip in [false, true] {
+            for yaw in [0.0, 33.0, 90.0, 200.0, 359.0] {
+                let probe = Cam { pos: [10.0, -20.0, 5.0], yaw, pitch: 0.0, roll: 0.0, fov: 60.0 };
+                let (f, ..) = basis(&probe, flip);
+                let target = [10.0, -20.0, 5.0];
+                // looking_at reads FLIP: build the same pose by hand for both directions
+                let (back, up) = (150.0f32, 180.0f32);
+                let c = Cam { pos: [target[0] - f[0] * back, target[1] - f[1] * back, target[2] + up], yaw, pitch: -(up.atan2(back).to_degrees()), roll: 0.0, fov: 60.0 };
+                let q = project(&c, flip, false, 16.0 / 9.0, target).unwrap();
+                assert!((q[0] - 0.5).abs() < 1e-3 && (q[1] - 0.5).abs() < 1e-3, "flip {flip} yaw {yaw}: {q:?}");
+                assert!((q[2] - back.hypot(up)).abs() < 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_edges_and_bad_numbers() {
+        let c = cam(0.0, 0.0);
+        let t = 30f32.to_radians().tan();
+        // horizontal field of view: the right edge at x = 1
+        let r = project(&c, false, true, 2.0, [100.0 * t, 100.0, 0.0]).unwrap();
+        assert!((r[0] - 1.0).abs() < 1e-4 && (r[1] - 0.5).abs() < 1e-4);
+        // vertical field of view on a 2:1 screen: the right edge is twice as far out
+        let r = project(&c, false, false, 2.0, [200.0 * t, 100.0, 0.0]).unwrap();
+        assert!((r[0] - 1.0).abs() < 1e-4);
+        // too close to the lens and behind: nothing
+        assert!(project(&c, false, false, 1.0, [0.0, 0.2, 0.0]).is_none());
+        assert!(project(&c, false, false, 1.0, [0.0, 0.0, 0.0]).is_none());
+        // NaN in a pin does not panic and gives nothing usable on screen
+        assert!(project(&c, false, false, 1.0, [f32::NAN, 100.0, 0.0]).is_none_or(|q| !q[0].is_finite()));
+        assert_eq!(wrap180(-190.0), 170.0);
+        let a = cam(10.0, 5.0);
+        assert_eq!(lerp_cam(&a, &cam(50.0, -5.0), 0.0), a);
+        assert_eq!(lerp_cam(&a, &cam(50.0, -5.0), 7.0).yaw, 50.0, "past the end stays at the end");
+    }
+
+    // ---- map mode: the game is always given back ----
+
+    use crate::scriptthread::mock;
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn game(id: u64, _: &[u64]) -> Option<[u64; 4]> {
+        Some(match id {
+            crate::scriptthread::PLAYER_PED_ID => [5, 6, 0, 0],
+            GET_ENTITY_COORDS => {
+                let v = v3([100.0, 200.0, 30.0]);
+                [v[0], v[1], 0, 0]
+            }
+            CREATE_CAMERA => [7, 0, 0, 0],
+            GET_VEHICLE_PED_IS_USING => [0; 4],
+            _ => [0; 4],
+        })
+    }
+
+    fn no_camera(id: u64, a: &[u64]) -> Option<[u64; 4]> {
+        if id == CREATE_CAMERA { Some([0; 4]) } else { game(id, a) }
+    }
+
+    fn calls_of(calls: &[(u64, Vec<u64>)], id: u64) -> Vec<Vec<u64>> {
+        calls.iter().filter(|c| c.0 == id).map(|c| c.1.clone()).collect()
+    }
+
+    fn reset() {
+        OPEN.store(false, Ordering::Relaxed);
+        VIEW3D.store(true, Ordering::Relaxed);
+        PAUSE.store(0, Ordering::Relaxed);
+        frame();
+        *ENG.lock().unwrap_or_else(|p| p.into_inner()) = Eng { cam: 0, frozen: Vec::new(), paused: 255, interior: 0, frames: 0, last: None, prev_rot: None, wheel: (false, false), tries: 0 };
+        *POSE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        clear_held();
+        mock::take();
+    }
+
+    fn engage(pause: u8) {
+        reset();
+        PAUSE.store(pause, Ordering::Relaxed);
+        OPEN.store(true, Ordering::Relaxed);
+        frame();
+        frame();
+        let e = ENG.lock().unwrap();
+        assert_eq!(e.cam, 7);
+        assert_eq!(e.paused, pause);
+        assert_eq!(e.frozen, vec![[5, 6]]);
+        drop(e);
+        assert!(engaged());
+    }
+
+    fn assert_given_back(calls: &[(u64, Vec<u64>)], pause: u8, what: &str) {
+        let e = ENG.lock().unwrap();
+        assert!(e.cam == 0 && e.paused == 255 && e.frozen.is_empty(), "{what}: still holding");
+        drop(e);
+        assert!(!engaged(), "{what}: pose kept");
+        assert!(calls_of(calls, RENDER_SCRIPT_CAMS).iter().any(|a| a[0] == 0), "{what}: script cameras still render");
+        assert_eq!(calls_of(calls, DESTROY_CAM), vec![vec![7, 0]], "{what}");
+        assert!(calls_of(calls, FREEZE_ENTITY_POSITION).contains(&vec![5, 6, 0]), "{what}: player still frozen");
+        assert!(!calls_of(calls, CLEAR_FOCUS).is_empty(), "{what}: focus not cleared");
+        let one = u64::from(1.0f32.to_bits());
+        match pause {
+            0 => assert_eq!(calls_of(calls, SET_TIME_SCALE).last(), Some(&vec![one]), "{what}: time still stopped"),
+            1 => assert_eq!(calls_of(calls, SET_GAME_PAUSED).last(), Some(&vec![0]), "{what}: game still paused"),
+            _ => assert!(calls_of(calls, SET_TIME_SCALE).is_empty() && calls_of(calls, SET_GAME_PAUSED).is_empty(), "{what}: touched the clock"),
+        }
+        // and nothing holds the game again on the next frames
+        frame();
+        frame();
+        let after = mock::take();
+        assert!(calls_of(&after, SET_TIME_SCALE).is_empty() && calls_of(&after, SET_GAME_PAUSED).is_empty() && calls_of(&after, CREATE_CAMERA).is_empty(), "{what}: held again");
+    }
+
+    #[test]
+    fn closing_gives_the_game_back_in_every_way() {
+        let _s = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        mock::on(game);
+        for pause in 0..3u8 {
+            for how in ["esc", "flat", "unload", "teleport"] {
+                engage(pause);
+                let held = mock::take();
+                match pause {
+                    0 => assert!(calls_of(&held, SET_TIME_SCALE).contains(&vec![0]), "time stopped while open"),
+                    1 => assert!(calls_of(&held, SET_GAME_PAUSED).contains(&vec![1])),
+                    _ => {}
+                }
+                match how {
+                    // Esc or the key: the worker clears OPEN, the next frame gives back
+                    "esc" => OPEN.store(false, Ordering::Relaxed),
+                    // G: the flat map while open
+                    "flat" => VIEW3D.store(false, Ordering::Relaxed),
+                    // plugin unload: `unloading` runs while the tick still does
+                    "unload" => shutdown(),
+                    // a teleport from the map
+                    _ => leave(),
+                }
+                frame();
+                let calls = mock::take();
+                assert_given_back(&calls, pause, &format!("{how} (pause mode {pause})"));
+            }
+        }
+        reset();
+        mock::off();
+    }
+
+    #[test]
+    fn changing_the_hold_while_open_undoes_the_old_one() {
+        let _s = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        mock::on(game);
+        engage(0);
+        mock::take();
+        PAUSE.store(1, Ordering::Relaxed);
+        frame();
+        let calls = mock::take();
+        assert_eq!(calls_of(&calls, SET_TIME_SCALE), vec![vec![u64::from(1.0f32.to_bits())]], "time runs again before the pause");
+        assert_eq!(calls_of(&calls, SET_GAME_PAUSED), vec![vec![1]]);
+        OPEN.store(false, Ordering::Relaxed);
+        frame();
+        let calls = mock::take();
+        assert_eq!(calls_of(&calls, SET_GAME_PAUSED), vec![vec![0]]);
+        assert!(calls_of(&calls, SET_TIME_SCALE).is_empty());
+        reset();
+        mock::off();
+    }
+
+    #[test]
+    fn no_camera_means_the_flat_map_and_no_hold() {
+        let _s = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        mock::on(no_camera);
+        reset();
+        OPEN.store(true, Ordering::Relaxed);
+        frame();
+        frame();
+        let calls = mock::take();
+        assert!(!VIEW3D.load(Ordering::Relaxed), "fell back to the flat map");
+        assert!(calls_of(&calls, SET_TIME_SCALE).is_empty() && calls_of(&calls, FREEZE_ENTITY_POSITION).is_empty());
+        assert!(!engaged());
+        reset();
+        mock::off();
+    }
+
+    #[test]
+    fn held_keys_are_let_go() {
+        let _s = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        set_held(0x57, true);
+        set_held(0x1ff, true);
+        assert!(held(&[0x57]));
+        clear_held();
+        assert!(!held(&[0x57, 0xff]));
     }
 
     #[test]
