@@ -478,6 +478,8 @@ enum Mode {
     Card,
     Layers,
     Search,
+    /// Y: typing a name for your pin.
+    Name,
 }
 
 struct St {
@@ -502,6 +504,12 @@ struct St {
     measure3: Vec<[f32; 3]>,
     player: Option<([f32; 3], f32)>,
     toast: Option<(String, std::time::Instant)>,
+    /// K: the legend shown.
+    legend: bool,
+    /// Mode::Name: the pin name being typed.
+    edit: String,
+    /// The layer N jumps in when no pin is selected (the last one picked in the layers list).
+    last_cat: Option<String>,
 }
 
 static ST: Mutex<St> = Mutex::new(St {
@@ -523,6 +531,9 @@ static ST: Mutex<St> = Mutex::new(St {
     measure3: Vec::new(),
     player: None,
     toast: None,
+    legend: false,
+    edit: String::new(),
+    last_cat: None,
 });
 
 fn st() -> std::sync::MutexGuard<'static, St> {
@@ -568,7 +579,7 @@ fn load_saved(s: &mut St) {
         None => String::new(),
     };
     s.done = read("altmap-done.txt").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
-    s.pins = read("altmap-pins.txt").lines().filter(|l| !l.starts_with('#')).filter_map(parse_pin).collect();
+    s.pins = read_pins(&read("altmap-pins.txt"));
     load_settings_text(s, &read("altmap.txt"));
     MARKS.fetch_add(1, Ordering::Relaxed);
     if s.center == [0.0, 0.0]
@@ -607,6 +618,7 @@ fn load_settings_text(s: &mut St, text: &str) {
                 },
                 Ordering::Relaxed,
             ),
+            "legend" => s.legend = v.trim() == "1",
             "hidden" => s.hidden = v.split('|').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect(),
             _ => {}
         }
@@ -624,18 +636,41 @@ fn save_settings() {
     save_settings_of(&s);
 }
 
-fn save_settings_of(s: &St) {
-    let text = format!(
-        "# Altify M.A.P settings\nkey={:#x}\nfollow={}\nview={}\npause={}\nhidden={}\n",
+/// altmap.txt as written: the key, follow, view, hold, legend and the hidden layers.
+fn settings_text(s: &St) -> String {
+    format!(
+        "# Altify M.A.P settings\nkey={:#x}\nfollow={}\nview={}\npause={}\nlegend={}\nhidden={}\n",
         KEY.load(Ordering::Relaxed),
         u8::from(s.follow),
         if view3d::VIEW3D.load(Ordering::Relaxed) { "3d" } else { "flat" },
         ["time", "game", "off"][view3d::PAUSE.load(Ordering::Relaxed).min(2) as usize],
-        s.hidden.iter().cloned().collect::<Vec<_>>().join("|")
-    );
+        u8::from(s.legend),
+        s.hidden.iter().map(|c| c.replace(['|', '\n', '\r'], " ")).collect::<Vec<_>>().join("|")
+    )
+}
+
+fn save_settings_of(s: &St) {
     if let Some(p) = crate::log::beside("altmap.txt") {
-        let _ = std::fs::write(p, text);
+        let _ = std::fs::write(p, settings_text(s));
     }
+}
+
+/// altmap-pins.txt as written: `x,y,z,name` per pin (a name keeps its commas, loses line breaks).
+fn pins_text(pins: &[([f32; 3], String)]) -> String {
+    let mut t = String::from("# Altify M.A.P: your pins (x,y,z,name)\n");
+    for (p, n) in pins {
+        t += &format!("{:.2},{:.2},{:.2},{}\n", p[0], p[1], p[2], n.replace(['\n', '\r'], " ").trim());
+    }
+    t
+}
+
+fn read_pins(text: &str) -> Vec<([f32; 3], String)> {
+    text.lines().filter(|l| !l.starts_with('#')).filter_map(parse_pin).collect()
+}
+
+/// A name for a new pin: "Pin n" with the smallest n no pin has.
+fn new_pin_name(pins: &[([f32; 3], String)]) -> String {
+    (1..).map(|n| format!("Pin {n}")).find(|n| !pins.iter().any(|p| p.1 == *n)).unwrap_or_default()
 }
 
 fn save_done(s: &St) {
@@ -652,12 +687,8 @@ fn save_done(s: &St) {
 
 fn save_pins(s: &St) {
     MARKS.fetch_add(1, Ordering::Relaxed);
-    let mut t = String::from("# Altify M.A.P: your pins (x,y,z,name)\n");
-    for (p, n) in &s.pins {
-        t += &format!("{:.2},{:.2},{:.2},{}\n", p[0], p[1], p[2], n.replace(['\n', '\r'], " "));
-    }
     if let Some(p) = crate::log::beside("altmap-pins.txt") {
-        let _ = std::fs::write(p, t);
+        let _ = std::fs::write(p, pins_text(&s.pins));
     }
 }
 
@@ -840,7 +871,7 @@ fn run_job(g: &Game, j: Job) -> String {
             let (p, hit) = view3d::look_at(c);
             let name = {
                 let mut s = st();
-                let name = format!("Pin {}", s.pins.len() + 1);
+                let name = new_pin_name(&s.pins);
                 s.pins.push((p, name.clone()));
                 save_pins(&s);
                 name
@@ -876,7 +907,7 @@ fn run_job(g: &Game, j: Job) -> String {
             let z = crate::spawn::ground_z(g, xy[0], xy[1], 1000.0).filter(|z| z.is_finite()).or_else(|| st().player.map(|p| p.0[2])).unwrap_or(0.0);
             let name = {
                 let mut s = st();
-                let name = format!("Pin {}", s.pins.len() + 1);
+                let name = new_pin_name(&s.pins);
                 s.pins.push(([xy[0], xy[1], z], name.clone()));
                 save_pins(&s);
                 name
@@ -884,6 +915,12 @@ fn run_job(g: &Game, j: Job) -> String {
             format!("{} {name}", tr("dropped"))
         }
     }
+}
+
+/// The world direction (x east, y north) of a game heading: 0 north, counter-clockwise.
+fn heading_dir(h: f32) -> [f32; 2] {
+    let r = h.to_radians();
+    [-r.sin(), r.cos()]
 }
 
 /// Compass bearing from `a` to `b`: degrees clockwise from north (+y), and its 8-point name.
@@ -896,6 +933,40 @@ fn bearing(a: [f32; 3], b: [f32; 3]) -> (f32, &'static str) {
 fn metres(m: f32) -> String {
     if m >= 1000.0 { format!("{:.2} km", m / 1000.0) } else { format!("{m:.0} m") }
 }
+
+/// A legend row's picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sym {
+    /// A layer's shape (0 circle, 1 square, 2 diamond, 3 triangle).
+    Shape(u8),
+    /// The Altify mark: a hidden thing.
+    Mark,
+    Done,
+    /// 3D: far pins grouped, with their count.
+    Group,
+    Selected,
+    You,
+    Cross,
+}
+
+/// The legend (K): what each picture means, then the keys that are easy to miss.
+fn legend_rows(three: bool) -> Vec<(Sym, &'static str)> {
+    let mut v = vec![
+        (Sym::Shape(0), tr("circle, square, diamond, triangle: a layer (colours in the layers list)")),
+        (Sym::Mark, tr("the Altify mark: a hidden thing, not on the game's map")),
+        (Sym::Done, tr("grey: marked done (M)")),
+        (Sym::Selected, tr("ringed: the selected pin (Tab, search, N)")),
+        (Sym::You, tr("arrow: you, pointing where you face")),
+        (Sym::Cross, if three { tr("cross: where T, V and H go with no pin selected") } else { tr("cross: the map centre (T, V, H with no pin, P, R)") }),
+    ];
+    if three {
+        v.insert(3, (Sym::Group, tr("ring with a number: far pins grouped; fly closer")));
+    }
+    v
+}
+
+/// The keys the legend lists (the footer has the rest).
+const LEGEND_KEYS: &str = "N nearest of the layer  ·  X run the command  ·  I inside  ·  Y rename your pin  ·  K legend";
 
 /// How a card row is coloured.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -988,15 +1059,81 @@ fn nearest_shown(d: &Data, s: &St, at: [f32; 2]) -> Vec<usize> {
     v.into_iter().map(|x| x.1).take(40).collect()
 }
 
-fn search(d: &Data, s: &St) -> Vec<usize> {
-    let q = s.query.to_lowercase();
+/// Search hits at most.
+const MAX_HITS: usize = 300;
+
+/// The fewest edits (insert, delete, change one letter) that turn `q` into some part of `t`.
+fn fuzzy_dist(q: &[char], t: &[char]) -> usize {
+    // Sellers: edit distance with a free start and end in the text
+    let mut col: Vec<usize> = (0..=q.len()).collect();
+    let mut best = col[q.len()];
+    for &tc in t {
+        let mut diag = col[0];
+        col[0] = 0;
+        for i in 1..=q.len() {
+            let up = col[i];
+            col[i] = (diag + usize::from(q[i - 1] != tc)).min(up + 1).min(col[i - 1] + 1);
+            diag = up;
+        }
+        best = best.min(col[q.len()]);
+    }
+    best
+}
+
+/// How well a typed query matches a pin, lower is better, None no match: 0 the name exactly,
+/// 1 the name starts with it, 2 a word of the name starts with it, 3 the name holds it, 4 the
+/// layer starts with it, 5 the layer or the trainer command holds it, 6 a near miss (a letter or
+/// two wrong, missing or extra) in the name or the command.
+fn rank(q: &str, name: &str, cat: &str, cmd: &str) -> Option<u8> {
+    let q = q.trim().to_lowercase();
     if q.is_empty() {
+        return None;
+    }
+    let n = name.to_lowercase();
+    if n == q {
+        return Some(0);
+    }
+    if n.starts_with(&q) {
+        return Some(1);
+    }
+    if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)) {
+        return Some(2);
+    }
+    if n.contains(&q) {
+        return Some(3);
+    }
+    let (c, m) = (cat.to_lowercase(), cmd.to_lowercase());
+    if c.starts_with(&q) {
+        return Some(4);
+    }
+    if c.contains(&q) || m.contains(&q) {
+        return Some(5);
+    }
+    let qc: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
+    let allowed = match qc.len() {
+        0..=2 => return None,
+        3..=5 => 1,
+        6..=9 => 2,
+        _ => 3,
+    };
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<Vec<char>>();
+    (fuzzy_dist(&qc, &squash(&n)) <= allowed || fuzzy_dist(&qc, &squash(&m)) <= allowed).then_some(6)
+}
+
+/// The pins the query finds, best first (then by name), at most MAX_HITS.
+fn search(d: &Data, s: &St) -> Vec<usize> {
+    if s.query.trim().is_empty() {
         return Vec::new();
     }
-    (0..d.locs.len() + s.pins.len())
-        .filter(|&i| pin_ref(d, s, i).is_some_and(|(c, n, _)| n.to_lowercase().contains(&q) || c.to_lowercase().contains(&q)))
-        .take(300)
-        .collect()
+    let mut hits: Vec<(u8, &str, usize)> = (0..d.locs.len() + s.pins.len())
+        .filter_map(|i| {
+            let (c, n, _) = pin_ref(d, s, i)?;
+            let cmd = d.locs.get(i).map_or("", |l| l.cmd.as_str());
+            rank(&s.query, n, c, cmd).map(|r| (r, n, i))
+        })
+        .collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().take(MAX_HITS).map(|h| h.2).collect()
 }
 
 /// The layers list: (category or "" for All, shown count, done count).
@@ -1044,6 +1181,32 @@ fn key(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
         return None;
     }
     match s.mode {
+        Mode::Name => {
+            match vk {
+                0x1b => s.mode = Mode::Card,
+                0x08 => {
+                    s.edit.pop();
+                }
+                0x0d => {
+                    let n = s.edit.trim().to_string();
+                    if let Some(j) = s.sel.and_then(|i| i.checked_sub(d.locs.len())).filter(|&j| j < s.pins.len())
+                        && !n.is_empty()
+                    {
+                        s.pins[j].1 = n;
+                        save_pins(s);
+                    }
+                    s.mode = Mode::Card;
+                }
+                _ => {
+                    if s.edit.chars().count() < MAX_PIN_NAME
+                        && let Some(c) = crate::ws_api::char_of(vk, shift)
+                    {
+                        s.edit.push(c);
+                    }
+                }
+            }
+            return None;
+        }
         Mode::Search => {
             match vk {
                 0x1b => s.mode = Mode::Map,
@@ -1106,11 +1269,20 @@ fn key(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
                     s.hidden.clear();
                     save_settings_of(s);
                 }
+                0x4e => {
+                    let c = rows[s.layer_row.min(rows.len() - 1)].0.clone();
+                    if !c.is_empty() && c != GROUP {
+                        jump_nearest(d, s, Some(c));
+                    }
+                }
                 _ => {}
             }
             return None;
         }
         Mode::Map | Mode::Card => {}
+    }
+    if let Some(j) = shared_key(d, s, vk) {
+        return j;
     }
     let sel = s.sel.and_then(|i| pin(d, s, i).map(|x| (i, x)));
     let step = |s: &St| 140.0 / scale_of(d, s.zoom, 1000);
@@ -1209,7 +1381,6 @@ fn key(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
                 }
             };
         }
-        0x58 => return run_cmd(d, s),
         _ => {}
     }
     None
@@ -1236,6 +1407,64 @@ fn pin_job(d: &Data, s: &mut St, i: usize, p: [f32; 3], name: &str, how: u8) -> 
     }
 }
 
+/// Longest pin name typed with Y.
+const MAX_PIN_NAME: usize = 60;
+
+/// The pin of layer `cat` nearest `at`; after `after` (the pin N picked last) the next further
+/// one, and round again after the farthest.
+fn nearest_of(d: &Data, s: &St, cat: &str, at: [f32; 2], after: Option<usize>) -> Option<usize> {
+    let mut v: Vec<(f32, usize)> = (0..d.locs.len() + s.pins.len()).filter_map(|i| pin_ref(d, s, i).filter(|(c, ..)| *c == cat).map(|(_, _, p)| (dist2(p, at), i))).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let k = after.and_then(|a| v.iter().position(|x| x.1 == a)).map_or(0, |k| (k + 1) % v.len());
+    v.get(k).map(|x| x.1)
+}
+
+/// N: the nearest pin of a layer (`cat`, else the selected pin's, else the last one picked in the
+/// layers list) to you, or to the view when your position is not known; again: the next one.
+fn jump_nearest(d: &Data, s: &mut St, cat: Option<String>) {
+    let cat = cat.or_else(|| s.sel.and_then(|i| pin_ref(d, s, i)).map(|p| p.0.to_string())).or_else(|| s.last_cat.clone());
+    let toast = |s: &mut St, t: String| s.toast = Some((t, std::time::Instant::now()));
+    let Some(cat) = cat else { return toast(s, tr("N: select a pin, or a layer in the list (L), first").into()) };
+    let at = s.player.map(|p| [p.0[0], p.0[1]]).or_else(|| view3d::pose().filter(|_| view3d::VIEW3D.load(Ordering::Relaxed)).map(|c| [c.pos[0], c.pos[1]])).unwrap_or_else(|| focus(s));
+    let after = s.sel.filter(|&i| pin_ref(d, s, i).is_some_and(|p| p.0 == cat));
+    let Some(i) = nearest_of(d, s, &cat, at, after) else { return toast(s, format!("{cat}: {}", tr("nothing in this layer"))) };
+    let Some((_, name, p)) = pin(d, s, i) else { return };
+    if s.hidden.remove(&cat) {
+        save_settings_of(s);
+    }
+    s.last_cat = Some(cat.clone());
+    s.sel = Some(i);
+    s.follow = false;
+    s.center = [p[0], p[1]];
+    s.zoom = s.zoom.max(8);
+    if s.mode == Mode::Layers {
+        s.mode = Mode::Map;
+    }
+    view3d::fly_to_point(p);
+    toast(s, format!("{} {cat}: {name}, {}", tr("nearest"), metres(dist2(p, at).sqrt())));
+}
+
+/// Keys the flat map and the 3D view share: N nearest, K legend, X command, Y rename your pin.
+fn shared_key(d: &Data, s: &mut St, vk: u16) -> Option<Option<Job>> {
+    match vk {
+        0x4e => jump_nearest(d, s, None),
+        0x4b => {
+            s.legend = !s.legend;
+            save_settings_of(s);
+        }
+        0x58 => return Some(run_cmd(d, s)),
+        0x59 => match s.sel.and_then(|i| i.checked_sub(d.locs.len())).and_then(|j| s.pins.get(j)) {
+            Some(p) => {
+                s.edit = p.1.clone();
+                s.mode = Mode::Name;
+            }
+            None => s.toast = Some((tr("Y renames your own pins (P drops one)").into(), std::time::Instant::now())),
+        },
+        _ => return None,
+    }
+    Some(None)
+}
+
 /// X: the selected marker's trainer command.
 fn run_cmd(d: &Data, s: &mut St) -> Option<Job> {
     let cmd = s.sel.and_then(|i| d.locs.get(i)).map(|l| l.cmd.clone()).filter(|c| !c.is_empty());
@@ -1249,6 +1478,9 @@ fn run_cmd(d: &Data, s: &mut St) -> Option<Job> {
 /// held by the camera each frame (view3d), not here.
 fn key3d(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
     use view3d::Preset;
+    if let Some(j) = shared_key(d, s, vk) {
+        return j;
+    }
     let sel = s.sel.and_then(|i| pin(d, s, i).map(|x| (i, x)));
     let me = s.player.map(|p| p.0);
     let cam = view3d::pose();
@@ -1353,7 +1585,6 @@ fn key3d(d: &Data, s: &mut St, vk: u16, shift: bool) -> Option<Job> {
                 None => cam.map(|c| Job::GoLook(c, if how == 3 { 0 } else { how })),
             };
         }
-        0x58 => return run_cmd(d, s),
         _ => {}
     }
     None
@@ -1763,8 +1994,9 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
     cv.rect(0, h - foot, w, foot, 0xff0a_1220);
     let hint = match s.mode {
         Mode::Search => tr("type to search  ·  Up / Down pick  ·  Enter go to it  ·  Esc back"),
-        Mode::Layers => tr("Up / Down move  ·  Enter / Space show or hide  ·  A show all  ·  Esc or L back"),
-        _ => tr("Arrows / WASD pan  ·  + / - zoom  ·  Tab next pin  ·  Enter card  ·  T teleport  ·  V in vehicle  ·  H +300 m  ·  L layers  ·  / search  ·  M done  ·  P pin  ·  F follow  ·  R measure  ·  G 3D  ·  Esc close"),
+        Mode::Layers => tr("Up / Down move  ·  Enter / Space show or hide  ·  A show all  ·  N nearest of it  ·  Esc or L back"),
+        Mode::Name => tr("type the name  ·  Enter keep  ·  Esc back"),
+        _ => tr("Arrows / WASD pan  ·  + / - zoom  ·  Tab next pin  ·  N nearest  ·  Enter card  ·  T teleport  ·  V in vehicle  ·  H +300 m  ·  X command  ·  L layers  ·  / search  ·  M done  ·  P pin  ·  F follow  ·  R measure  ·  K legend  ·  G 3D  ·  Esc close"),
     };
     text(sz(14.0), h - foot, w - sz(140.0), foot, hint, DIM, 13.0, false, false);
     crate::brand::Buf { px: &mut cv.px, w, h }.mark((w - sz(104.0)) as f32, (h - foot / 2) as f32, 8.0 * k);
@@ -1802,6 +2034,12 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
                     let right = if *done > 0 { format!("{done}/{count}") } else { count.to_string() };
                     text(lx + lw - sz(130.0), y, sz(120.0), row, &right, if *done > 0 { ACCENT } else { DIM }, 14.0, false, true);
                 }
+            }
+            Mode::Name => {
+                text(lx, py0 + sz(10.0), lw, sz(30.0), tr("Pin name"), ACCENT, 20.0, true, false);
+                cv.rect(lx, py0 + sz(46.0), lw, sz(34.0), 0xff1a_2838);
+                text(lx + sz(10.0), py0 + sz(46.0), lw - sz(20.0), sz(34.0), &format!("{}_", s.edit), TEXT, 17.0, false, false);
+                text(lx, py0 + sz(86.0), lw, sz(22.0), tr("Enter keeps it, Esc leaves it as it was"), DIM, 13.0, false, false);
             }
             Mode::Search => {
                 text(lx, py0 + sz(10.0), lw, sz(30.0), tr("Search"), ACCENT, 20.0, true, false);
@@ -1867,6 +2105,39 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
         cv.shape(sz(24.0), y + sz(11.0), sz(5.0), kind, col);
         text(sz(36.0), y, sz(220.0), sz(22.0), &format!("{cat}  {done}/{count}"), TEXT, 13.0, false, false);
     }
+    // the legend (K), top left over the map
+    if s.legend {
+        let rows = legend_rows(false);
+        let (gx, gy, gw, row) = (sz(12.0), my + sz(12.0), sz(470.0), sz(24.0));
+        let gh = sz(40.0) + (rows.len() as i32 + 1) * row;
+        cv.rect(gx, gy, gw, gh, 0xee0a_1220);
+        cv.rect(gx, gy, sz(2.0), gh, ACCENT);
+        text(gx + sz(14.0), gy + sz(6.0), gw, sz(26.0), tr("Legend"), ACCENT, 16.0, true, false);
+        for (n, (sym, what)) in rows.iter().enumerate() {
+            let (ix, iy) = (gx + sz(24.0), gy + sz(40.0) + n as i32 * row + row / 2);
+            match sym {
+                Sym::Shape(_) => {
+                    for (k, kind) in [0u8, 1, 2, 3].iter().enumerate() {
+                        cv.shape(ix - sz(8.0) + k as i32 * sz(6.0), iy, sz(3.0), *kind, TEXT);
+                    }
+                }
+                Sym::Mark => crate::brand::Buf { px: &mut cv.px, w, h }.mark_in(ix as f32, iy as f32, 8.0 * k, crate::brand::GOLD, crate::brand::MAGENTA, 1.0),
+                Sym::Done => cv.shape(ix, iy, sz(6.0), 0, 0xff4a_5260),
+                Sym::Group | Sym::Selected => {
+                    cv.shape(ix, iy, sz(9.0), 0, ACCENT);
+                    cv.shape(ix, iy, sz(8.0), 0, 0xff05_0a12);
+                    cv.shape(ix, iy, sz(5.0), 0, TEXT);
+                }
+                Sym::You => cv.arrow(ix as f32, iy as f32, sz(9.0) as f32, 0.0, ACCENT, 0xff00_0000),
+                Sym::Cross => {
+                    cv.line([(ix - sz(8.0)) as f32, iy as f32], [(ix + sz(8.0)) as f32, iy as f32], 0xffff_ffff, 2);
+                    cv.line([ix as f32, (iy - sz(8.0)) as f32], [ix as f32, (iy + sz(8.0)) as f32], 0xffff_ffff, 2);
+                }
+            }
+            text(gx + sz(44.0), iy - row / 2, gw - sz(52.0), row, what, TEXT, 13.0, false, false);
+        }
+        text(gx + sz(14.0), gy + sz(40.0) + rows.len() as i32 * row, gw - sz(20.0), row, tr(LEGEND_KEYS), ACCENT, 12.0, false, false);
+    }
     if let Some((t, _)) = &s.toast {
         cv.rect(mx + mw / 2 - sz(300.0), my + sz(14.0), sz(600.0), sz(34.0), 0xee0a_1220);
         text(mx + mw / 2 - sz(290.0), my + sz(14.0), sz(580.0), sz(34.0), t, ACCENT, 16.0, true, false);
@@ -1912,7 +2183,7 @@ mod tests {
         assert_eq!(d.hidden_cats.len(), 2);
         let s = St {
             loaded: true, mode: Mode::Map, center: [0.0; 2], zoom: 0, follow: false, sel: None, tab: 0, hidden: BTreeSet::new(), layer_row: 0,
-            query: String::new(), results: Vec::new(), res_row: 0, done: BTreeSet::new(), pins: Vec::new(), measure: None, measure3: Vec::new(), player: None, toast: None,
+            query: String::new(), results: Vec::new(), res_row: 0, done: BTreeSet::new(), pins: Vec::new(), measure: None, measure3: Vec::new(), player: None, toast: None, legend: false, edit: String::new(), last_cat: None,
         };
         let rows: Vec<String> = layer_rows(&d, &s).into_iter().map(|r| r.0).collect();
         assert_eq!(rows, ["", "shops", MY_PINS, GROUP, "discoverables", "event triggers"]);
@@ -1949,7 +2220,7 @@ mod tests {
     fn st_empty() -> St {
         St {
             loaded: true, mode: Mode::Map, center: [0.0; 2], zoom: 0, follow: false, sel: None, tab: 0, hidden: BTreeSet::new(), layer_row: 0,
-            query: String::new(), results: Vec::new(), res_row: 0, done: BTreeSet::new(), pins: Vec::new(), measure: None, measure3: Vec::new(), player: None, toast: None,
+            query: String::new(), results: Vec::new(), res_row: 0, done: BTreeSet::new(), pins: Vec::new(), measure: None, measure3: Vec::new(), player: None, toast: None, legend: false, edit: String::new(), last_cat: None,
         }
     }
 
@@ -2048,7 +2319,7 @@ mod tests {
         s.query = "gun".into();
         assert_eq!(search(&d, &s), vec![0, 3]);
         s.query = "SHOPS".into();
-        assert_eq!(search(&d, &s), vec![0, 1], "categories match too, in any case");
+        assert_eq!(search(&d, &s), vec![1, 0], "categories match too, in any case; equal ranks by name");
         s.query.clear();
         assert!(search(&d, &s).is_empty());
         // nearest first, hidden layers left out, my pins included
@@ -2191,6 +2462,156 @@ mod tests {
         s.sel = Some(1);
         assert!(matches!(key(&d, &mut s, 0x49, false), Some(Job::Go(q, _)) if q == [200.0, 300.0, 6.5]));
         assert!(matches!(key(&d, &mut s, 0x54, false), Some(Job::Go(q, _)) if q == [210.0, 290.0, 4.0]));
+    }
+
+    #[test]
+    fn search_ranks_exact_then_prefix_then_inside_then_fuzzy() {
+        assert_eq!(rank("car crash", "Car crash", "events", ""), Some(0));
+        assert_eq!(rank("car", "Car crash: start 1", "events", ""), Some(1));
+        assert_eq!(rank("crash", "Car crash: start 1", "events", ""), Some(2));
+        assert_eq!(rank("rash", "Car crash: start 1", "events", ""), Some(3));
+        assert_eq!(rank("event", "Car crash: start 1", "event starts", "/event start carcrash"), Some(4));
+        assert_eq!(rank("starts", "Car crash", "event starts", ""), Some(5), "inside the layer name");
+        assert_eq!(rank("carcrash", "Car crash: start 1", "events", "/event start carcrash"), Some(5), "the command");
+        assert_eq!(rank("crsh", "Car crash", "events", ""), Some(6), "a letter missing");
+        assert_eq!(rank("strip clob", "Strip club: cage", "scene spots", ""), Some(6));
+        assert_eq!(rank("airportheist", "Airport heist finale", "missions", ""), Some(6), "spaces do not matter to a near miss");
+        assert_eq!(rank("xyz", "Car crash", "events", ""), None);
+        assert_eq!(rank("cr", "Abc", "x", ""), None, "two letters are never fuzzy");
+        assert_eq!(rank("   ", "Car crash", "events", ""), None);
+        assert_eq!(rank("CAR", "car crash", "events", ""), Some(1), "any case");
+        assert_eq!(fuzzy_dist(&['a', 'b', 'c'], &"xxabcxx".chars().collect::<Vec<_>>()), 0);
+        assert_eq!(fuzzy_dist(&['a', 'b', 'c'], &[]), 3);
+        // the list: best first, then shorter names, then by name
+        let d = data_of(
+            parse_locations(
+                r#"{"locations": [
+            {"cat": "events", "name": "Big car crash", "x": 1, "y": 1},
+            {"cat": "events", "name": "Car crash: start 2", "x": 2, "y": 1, "cmd": "/event start carcrash"},
+            {"cat": "events", "name": "Car crash", "x": 3, "y": 1},
+            {"cat": "car parks", "name": "Lot", "x": 4, "y": 1},
+            {"cat": "shops", "name": "Scar tattoo", "x": 5, "y": 1},
+            {"cat": "shops", "name": "Cra", "x": 6, "y": 1}
+        ]}"#,
+            ),
+            None,
+        );
+        let mut s = st_empty();
+        s.query = "car".into();
+        assert_eq!(search(&d, &s), vec![2, 1, 0, 4, 3, 5]);
+        // at most MAX_HITS
+        let many = data_of((0..MAX_HITS + 50).map(|i| Loc { name: format!("Car {i}"), ..parse_locations(r#"{"locations": [{"cat": "a", "x": 1, "y": 2}]}"#)[0].clone() }).collect(), None);
+        assert_eq!(search(&many, &s).len(), MAX_HITS);
+    }
+
+    #[test]
+    fn nearest_of_a_layer_and_again_the_next() {
+        let d = data_of(
+            parse_locations(
+                r#"{"locations": [
+            {"cat": "shops", "name": "far", "x": 900, "y": 0},
+            {"cat": "shops", "name": "near", "x": 10, "y": 0},
+            {"cat": "bars", "name": "nearest of all", "x": 1, "y": 0},
+            {"cat": "shops", "name": "mid", "x": 300, "y": 0}
+        ]}"#,
+            ),
+            None,
+        );
+        let mut s = st_empty();
+        assert_eq!(nearest_of(&d, &s, "shops", [0.0, 0.0], None), Some(1));
+        assert_eq!(nearest_of(&d, &s, "shops", [0.0, 0.0], Some(1)), Some(3));
+        assert_eq!(nearest_of(&d, &s, "shops", [0.0, 0.0], Some(3)), Some(0));
+        assert_eq!(nearest_of(&d, &s, "shops", [0.0, 0.0], Some(0)), Some(1), "round again");
+        assert_eq!(nearest_of(&d, &s, "none", [0.0, 0.0], None), None);
+        // N: from you, in the selected pin's layer; a hidden layer is shown again
+        s.player = Some(([0.0, 0.0, 0.0], 0.0));
+        s.hidden.insert("shops".into());
+        s.sel = Some(0);
+        key(&d, &mut s, 0x4e, false);
+        assert_eq!(s.sel, Some(1));
+        assert!(!s.hidden.contains("shops"));
+        key(&d, &mut s, 0x4e, false);
+        assert_eq!(s.sel, Some(3));
+        assert!(s.toast.as_ref().is_some_and(|t| t.0.contains("shops: mid")), "{:?}", s.toast);
+        // in the layers list, N on a layer row picks its nearest and goes back to the map
+        s.mode = Mode::Layers;
+        s.layer_row = layer_rows(&d, &s).iter().position(|r| r.0 == "bars").unwrap();
+        key(&d, &mut s, 0x4e, false);
+        assert_eq!((s.sel, s.mode, s.last_cat.as_deref()), (Some(2), Mode::Map, Some("bars")));
+        // nothing selected: the last layer picked
+        s.sel = None;
+        key(&d, &mut s, 0x4e, false);
+        assert_eq!(s.sel, Some(2));
+        let mut fresh = st_empty();
+        key(&d, &mut fresh, 0x4e, false);
+        assert!(fresh.sel.is_none() && fresh.toast.is_some(), "N with nothing to go on says so");
+    }
+
+    #[test]
+    fn pins_keep_their_names_and_settings_their_layers() {
+        let pins = vec![([1.5, -2.0, 3.25], "Stash, by the pier".to_string()), ([4.0, 5.0, 6.0], "two\nlines".to_string())];
+        let back = read_pins(&pins_text(&pins));
+        assert_eq!(back, vec![([1.5, -2.0, 3.25], "Stash, by the pier".to_string()), ([4.0, 5.0, 6.0], "two lines".to_string())]);
+        assert_eq!(new_pin_name(&back), "Pin 1");
+        assert_eq!(new_pin_name(&[([0.0; 3], "Pin 1".into()), ([0.0; 3], "Pin 3".into())]), "Pin 2");
+        // Y renames your pin: typed with the keyboard, Enter keeps it, Esc does not
+        let d = data_of(parse_locations(r#"{"locations": [{"cat": "shops", "name": "Shop", "x": 1, "y": 1}]}"#), None);
+        let mut s = st_empty();
+        s.pins = back;
+        s.sel = Some(0);
+        key(&d, &mut s, 0x59, false);
+        assert_eq!(s.mode, Mode::Map, "a shop is not yours to rename");
+        assert!(s.toast.is_some());
+        s.sel = Some(1);
+        key(&d, &mut s, 0x59, false);
+        assert_eq!((s.mode, s.edit.as_str()), (Mode::Name, "Stash, by the pier"));
+        for _ in 0..30 {
+            key(&d, &mut s, 0x08, false);
+        }
+        for (vk, shift) in [(0x48, true), (0x49, false), (0x4c, false), (0x4c, false), (0x20, false), (0x31, false)] {
+            key(&d, &mut s, vk, shift);
+        }
+        assert_eq!(s.edit, "Hill 1");
+        key(&d, &mut s, 0x0d, false);
+        assert_eq!((s.mode, s.pins[0].1.as_str()), (Mode::Card, "Hill 1"));
+        key(&d, &mut s, 0x59, false);
+        key(&d, &mut s, 0x58, false);
+        key(&d, &mut s, 0x1b, false);
+        assert_eq!(s.pins[0].1, "Hill 1", "Esc keeps the old name");
+        s.mode = Mode::Name;
+        s.edit = "x".repeat(MAX_PIN_NAME);
+        key(&d, &mut s, 0x41, false);
+        assert_eq!(s.edit.len(), MAX_PIN_NAME);
+        // altmap.txt: the hidden layers, legend and follow come back as they were saved
+        let mut a = st_empty();
+        a.hidden = ["event starts".to_string(), "mission spots".to_string()].into_iter().collect();
+        a.legend = true;
+        a.follow = true;
+        let mut b = st_empty();
+        let key_before = KEY.load(Ordering::Relaxed);
+        load_settings_text(&mut b, &settings_text(&a));
+        KEY.store(key_before, Ordering::Relaxed);
+        assert_eq!((b.hidden, b.legend, b.follow), (a.hidden.clone(), true, true));
+        // K turns the legend on and off
+        let mut s = st_empty();
+        key(&d, &mut s, 0x4b, false);
+        assert!(s.legend);
+        key(&d, &mut s, 0x4b, false);
+        assert!(!s.legend);
+        assert_eq!(legend_rows(true).len(), legend_rows(false).len() + 1);
+    }
+
+    #[test]
+    fn headings_point_the_way_the_game_means() {
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+        assert!(near(heading_dir(0.0), [0.0, 1.0]), "0 is north");
+        assert!(near(heading_dir(90.0), [-1.0, 0.0]), "90 is west (counter-clockwise)");
+        assert!(near(heading_dir(270.0), [1.0, 0.0]));
+        // the flat map's arrow points the same way: its tip is west of the centre at 90
+        let mut cv = Canvas { w: 41, h: 41, px: vec![0; 41 * 41] };
+        cv.arrow(20.0, 20.0, 12.0, 90.0, 0xffff_ffff, 0xffff_ffff);
+        let lit = |x: i32, y: i32| cv.px[(y * 41 + x) as usize] != 0;
+        assert!(lit(10, 20) && !lit(31, 20));
     }
 
     #[test]

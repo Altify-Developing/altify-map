@@ -860,6 +860,54 @@ fn line(b: &mut Buf, a: [f32; 2], c2: [f32; 2], col: u32, t: f32, alpha: f32) {
     }
 }
 
+/// Which way on screen (a unit vector, y down) the player faces: heading `hd` (the game's: 0 north,
+/// counter-clockwise) 6 m ahead of `me`, projected. None when that is not readable on screen
+/// (the camera looks along it, or it is behind).
+pub(super) fn screen_heading(c: &Cam, flip: bool, fov_h: bool, aspect: f32, me: [f32; 3], hd: f32) -> Option<[f32; 2]> {
+    let d = heading_dir(hd);
+    let a = project(c, flip, fov_h, aspect, [me[0], me[1], me[2] + 1.0])?;
+    let t = project(c, flip, fov_h, aspect, [me[0] + d[0] * 6.0, me[1] + d[1] * 6.0, me[2] + 1.0])?;
+    let (dx, dy) = ((t[0] - a[0]) * aspect, t[1] - a[1]);
+    let len = dx.hypot(dy);
+    (len > 1e-4 && len.is_finite()).then(|| [dx / len, dy / len])
+}
+
+/// A filled triangle just outside a ring of radius `r` at `c`, pointing along `u`.
+fn heading_arrow(b: &mut Buf, c: [f32; 2], u: [f32; 2], r: f32, col: u32) {
+    let n = [-u[1], u[0]];
+    let at = |along: f32, side: f32| [c[0] + u[0] * along + n[0] * side, c[1] + u[1] * along + n[1] * side];
+    let (tip, l, rr) = (at(r * 2.6, 0.0), at(r * 1.1, r * 0.8), at(r * 1.1, -r * 0.8));
+    tri(b, tip, l, rr, col);
+}
+
+/// A filled triangle (anti-aliased edges by 4x4 samples).
+fn tri(b: &mut Buf, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], col: u32) {
+    let side = |a: [f32; 2], c: [f32; 2], q: [f32; 2]| (c[0] - a[0]) * (q[1] - a[1]) - (c[1] - a[1]) * (q[0] - a[0]);
+    let area = side(p0, p1, p2);
+    if area.abs() < 1e-3 {
+        return;
+    }
+    let (x0, x1) = (p0[0].min(p1[0]).min(p2[0]).floor() as i32, p0[0].max(p1[0]).max(p2[0]).ceil() as i32);
+    let (y0, y1) = (p0[1].min(p1[1]).min(p2[1]).floor() as i32, p0[1].max(p1[1]).max(p2[1]).ceil() as i32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let mut hit = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let q = [x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0];
+                    let s = [side(p0, p1, q), side(p1, p2, q), side(p2, p0, q)];
+                    if s.iter().all(|v| v * area >= 0.0) {
+                        hit += 1;
+                    }
+                }
+            }
+            if hit > 0 {
+                b.over(x, y, col, hit as f32 / 16.0);
+            }
+        }
+    }
+}
+
 fn ring(b: &mut Buf, cx: f32, cy: f32, r: f32, t: f32, col: u32, fill: Option<u32>) {
     let o = r + t;
     for y in (cy - o - 1.0) as i32..=(cy + o + 1.0) as i32 {
@@ -1008,12 +1056,16 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
         line(&mut b, [cx + l * 0.6, cy], [cx + l * 2.0, cy], 0xffff_ffff, 2.0 * k, 0.9);
         line(&mut b, [cx, cy - l * 2.0], [cx, cy - l * 0.6], 0xffff_ffff, 2.0 * k, 0.9);
         line(&mut b, [cx, cy + l * 0.6], [cx, cy + l * 2.0], 0xffff_ffff, 2.0 * k, 0.9);
-        // you
-        if let Some((me, _)) = s.player
+        // you, and an arrow the way you face
+        if let Some((me, hd)) = s.player
             && let Some(q) = project(&c, flip, fov_h, aspect, [me[0], me[1], me[2] + 1.0])
         {
-            ring(&mut b, q[0] * w as f32, q[1] * h as f32, 7.0 * k, 3.0 * k, brand::TEAL, Some(0xc010_3040));
-            text((q[0] * w as f32) as i32 + sz(12.0), (q[1] * h as f32) as i32 - sz(10.0), sz(200.0), sz(20.0), tr("You"), brand::TEAL, 13.0, true, false);
+            let (qx, qy) = (q[0] * w as f32, q[1] * h as f32);
+            ring(&mut b, qx, qy, 7.0 * k, 3.0 * k, brand::TEAL, Some(0xc010_3040));
+            if let Some(u) = screen_heading(&c, flip, fov_h, aspect, me, hd) {
+                heading_arrow(&mut b, [qx, qy], u, 7.0 * k, brand::TEAL);
+            }
+            text(qx as i32 + sz(16.0), qy as i32 - sz(10.0), sz(200.0), sz(20.0), tr("You"), brand::TEAL, 13.0, true, false);
         }
     } else {
         text(w / 2 - sz(300.0), h / 2 - sz(20.0), sz(600.0), sz(40.0), tr("Starting the map camera..."), brand::TEXT, 18.0, true, false);
@@ -1075,7 +1127,14 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
     // right side: search, or the pin card
     let (cx0, cy0) = (w - card_w - sz(12.0), head + sz(12.0));
     let (cx, cw) = (cx0 + sz(16.0), card_w - sz(30.0));
-    if s.mode == Mode::Search {
+    if s.mode == Mode::Name {
+        b.rect(cx0, cy0, card_w, sz(130.0), 0xe010_1828);
+        b.rect(cx0, cy0, sz(3.0), sz(130.0), brand::TEAL);
+        text(cx, cy0 + sz(8.0), cw, sz(28.0), tr("Pin name"), brand::TEAL, 18.0, true, false);
+        b.rect(cx, cy0 + sz(42.0), cw, sz(34.0), 0xff1a_2838);
+        text(cx + sz(10.0), cy0 + sz(42.0), cw - sz(20.0), sz(34.0), &format!("{}_", s.edit), brand::TEXT, 16.0, false, false);
+        text(cx, cy0 + sz(84.0), cw, sz(22.0), tr("Enter keeps it, Esc leaves it as it was"), brand::DIM, 12.0, false, false);
+    } else if s.mode == Mode::Search {
         let ch = h - head - foot - sz(24.0);
         b.rect(cx0, cy0, card_w, ch, 0xe010_1828);
         b.rect(cx0, cy0, sz(3.0), ch, brand::TEAL);
@@ -1141,13 +1200,55 @@ pub(super) fn paint(w: i32, h: i32) -> Vec<u32> {
             text(cx, y + sz(4.0), cw, sz(22.0), tr("Enter: the full card"), brand::DIM, 12.0, false, false);
         }
     }
+    // the legend (K), bottom left beside the layers
+    if s.legend {
+        let rows = legend_rows(true);
+        let (gw, row) = (sz(480.0), sz(24.0));
+        let gh = sz(40.0) + (rows.len() as i32 + 1) * row;
+        let (gx, gy) = (lx0 + left_w + sz(12.0), h - foot - gh - sz(12.0));
+        b.rect(gx, gy, gw, gh, 0xe00a_1220);
+        b.rect(gx, gy, sz(3.0), gh, brand::TEAL);
+        text(gx + sz(14.0), gy + sz(6.0), gw, sz(26.0), tr("Legend"), brand::TEAL, 16.0, true, false);
+        for (n, (sym, what)) in rows.iter().enumerate() {
+            let (ix, iy) = (gx + sz(26.0), gy + sz(40.0) + n as i32 * row + row / 2);
+            match sym {
+                Sym::Shape(_) => {
+                    for kind in 0..4u8 {
+                        let sp = icon(brand::TEXT, kind, sz(4.0), false);
+                        blit(b.px, w, h, ix - sz(12.0) + i32::from(kind) * sz(8.0), iy, &sp, 1.0);
+                    }
+                }
+                Sym::Mark => blit(b.px, w, h, ix, iy, &icon(brand::GOLD, 4, sz(7.0), false), 1.0),
+                Sym::Done => blit(b.px, w, h, ix, iy, &icon(brand::TEXT, 0, sz(6.0), true), 1.0),
+                Sym::Group => {
+                    ring(&mut b, ix as f32, iy as f32, 9.0 * k, 2.0 * k, brand::TEXT, Some(0xd00a_1220));
+                    counts.push(T { x: ix - sz(9.0), y: iy - sz(9.0), w: sz(18.0), h: sz(18.0), s: "12".into(), c: brand::TEXT, size: 10.0 * k, bold: true, right: false, center: true });
+                }
+                Sym::Selected => {
+                    blit(b.px, w, h, ix, iy, &icon(brand::TEXT, 0, sz(5.0), false), 1.0);
+                    ring(&mut b, ix as f32, iy as f32, 9.0 * k, 2.0 * k, brand::TEAL, None);
+                }
+                Sym::You => {
+                    ring(&mut b, ix as f32 - 3.0 * k, iy as f32 + 3.0 * k, 5.0 * k, 2.0 * k, brand::TEAL, Some(0xc010_3040));
+                    heading_arrow(&mut b, [ix as f32 - 3.0 * k, iy as f32 + 3.0 * k], [0.707, -0.707], 5.0 * k, brand::TEAL);
+                }
+                Sym::Cross => {
+                    line(&mut b, [ix as f32 - 9.0 * k, iy as f32], [ix as f32 + 9.0 * k, iy as f32], 0xffff_ffff, 2.0 * k, 0.9);
+                    line(&mut b, [ix as f32, iy as f32 - 9.0 * k], [ix as f32, iy as f32 + 9.0 * k], 0xffff_ffff, 2.0 * k, 0.9);
+                }
+            }
+            text(gx + sz(46.0), iy - row / 2, gw - sz(54.0), row, what, brand::TEXT, 13.0, false, false);
+        }
+        text(gx + sz(14.0), gy + sz(40.0) + rows.len() as i32 * row, gw - sz(20.0), row, tr(LEGEND_KEYS), brand::TEAL, 12.0, false, false);
+    }
     // footer: keys, and the credit
     b.rect(0, h - foot, w, foot, 0xd80a_1220);
     b.rect(0, h - foot, w, sz(2.0), brand::EDGE);
     let hint = match s.mode {
         Mode::Search => tr("type to search  ·  Up / Down pick  ·  Enter fly to it  ·  Esc back"),
-        Mode::Layers => tr("Up / Down move  ·  Enter / Space show or hide  ·  A show all  ·  Esc or L back"),
-        _ => tr("WASD move  ·  Q / E down / up  ·  mouse or arrows look  ·  Z / C roll  ·  Shift fast  ·  + / - speed  ·  1 top-down  2 orbit  3 first-person  4 free  ·  Tab pin  ·  F fly to  ·  B back to you  ·  P pin  ·  R measure  ·  L layers  ·  / search  ·  G flat  ·  O pause  ·  Esc exit"),
+        Mode::Layers => tr("Up / Down move  ·  Enter / Space show or hide  ·  A show all  ·  N nearest of it  ·  Esc or L back"),
+        Mode::Name => tr("type the name  ·  Enter keep  ·  Esc back"),
+        _ => tr("WASD move  ·  Q / E down / up  ·  mouse or arrows look  ·  Z / C roll  ·  Shift fast  ·  + / - speed  ·  1 top-down  2 orbit  3 first-person  4 free  ·  Tab pin  ·  N nearest  ·  F fly to  ·  B back to you  ·  X command  ·  P pin  ·  R measure  ·  L layers  ·  / search  ·  K legend  ·  G flat  ·  O pause  ·  Esc exit"),
     };
     text(sz(14.0), h - foot, w - sz(170.0), foot, hint, brand::DIM, 12.0, false, false);
     b.mark((w - sz(104.0)) as f32, (h - foot / 2) as f32, 8.0 * k);
