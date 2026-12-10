@@ -126,7 +126,11 @@ unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_
         let (verb, rest) = line.trim().split_once(char::is_whitespace).map_or((line.trim(), ""), |(v, r)| (v, r.trim()));
         let out = match verb.to_ascii_lowercase().as_str() {
             "map" if rest.eq_ignore_ascii_case("reload") => altmap::reload(),
-            "map" => altmap::toggle(),
+            "map" => match altmap::chat_verb(rest) {
+                Some(out) => out,
+                None if rest.is_empty() => altmap::toggle(),
+                None => format!("unknown /map {rest}: /map help"),
+            },
             "mapkey" => {
                 match rest {
                     "" | "show" => {}
@@ -152,7 +156,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     h.on_tick(on_tick, std::ptr::null_mut());
     h.on_key(on_key, std::ptr::null_mut());
     h.on_overlay(on_draw, std::ptr::null_mut());
-    h.add_verb("map", VERB_CHAT | VERB_DEVCMD, "open or close Altify M.A.P; reload: read locations.json again", on_verb, std::ptr::null_mut());
+    h.add_verb("map", VERB_CHAT | VERB_DEVCMD, "open or close Altify M.A.P; find, nearest, go, run, layers, layer, hold, view, reload (/map help)", on_verb, std::ptr::null_mut());
     h.add_verb("mapkey", VERB_CHAT | VERB_DEVCMD, "next | off: the Altify M.A.P key", on_verb, std::ptr::null_mut());
     guard("map load", altmap::load);
     h.claim_key(u32::from(altmap::open_key()));

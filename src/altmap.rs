@@ -756,9 +756,253 @@ pub fn let_go() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// chat verbs: what the keys do, by command (`/map find`, `nearest`, `go`, `run`, `layers`, `layer`,
+// `hold`, `view`), so it can be done (and tested) without the keyboard
+
+/// Work a chat verb leaves to the map's worker: it asks the host where you are and teleports.
+enum Req {
+    Nearest(String),
+    Go(String, u8),
+    Run(String),
+}
+
+static REQS: Mutex<Vec<Req>> = Mutex::new(Vec::new());
+
+const CHAT_USAGE: &str = "usage: /map [find <text> | nearest <layer> | go <id|name> [vehicle|sky|inside] | run <id|name> | layers | layer <name> on|off | hold time|game|off | view 3d|flat | reload]";
+
+/// `/map <verb> ...`: None when `rest` is not one of these verbs (the caller opens or closes).
+pub fn chat_verb(rest: &str) -> Option<String> {
+    let (verb, arg) = rest.trim().split_once(char::is_whitespace).map_or((rest.trim(), ""), |(v, a)| (v, a.trim()));
+    let verb = verb.to_ascii_lowercase();
+    let queue = |r: Req, what: String| {
+        let mut q = REQS.lock().unwrap_or_else(|p| p.into_inner());
+        if q.len() >= 16 {
+            return tr("Altify M.A.P: busy, try again").to_string();
+        }
+        q.push(r);
+        what
+    };
+    Some(match verb.as_str() {
+        "find" | "search" if arg.is_empty() => "usage: /map find <text>".into(),
+        "find" | "search" => find_text(&data(), &st_loaded(), arg),
+        "nearest" if arg.is_empty() => "usage: /map nearest <layer> (/map layers)".into(),
+        "nearest" => queue(Req::Nearest(arg.into()), format!("{} {arg}...", tr("nearest"))),
+        "go" | "tp" => {
+            let (q, how) = split_how(arg);
+            if q.is_empty() {
+                return Some(CHAT_USAGE.into());
+            }
+            queue(Req::Go(q.clone(), how), format!("{} {q}...", tr("going to")))
+        }
+        "run" if arg.is_empty() => "usage: /map run <id|name>".into(),
+        "run" => queue(Req::Run(arg.into()), format!("{} {arg}...", tr("running the command of"))),
+        "layers" => layers_text(&data(), &st_loaded()),
+        "layer" => layer_switch(&data(), &mut st_loaded(), arg),
+        "hold" => match arg.to_ascii_lowercase().as_str() {
+            k @ ("time" | "game" | "off") => {
+                view3d::PAUSE.store(["time", "game", "off"].iter().position(|x| *x == k).unwrap_or(0) as u8, Ordering::Relaxed);
+                save_settings_of(&st_loaded());
+                format!("{}: {k}", tr("Altify M.A.P holds the game"))
+            }
+            _ => format!("{}: {} (/map hold time|game|off)", tr("Altify M.A.P holds the game"), ["time", "game", "off"][view3d::PAUSE.load(Ordering::Relaxed).min(2) as usize]),
+        },
+        "view" => match arg.to_ascii_lowercase().as_str() {
+            v @ ("3d" | "flat") => {
+                if OPEN.load(Ordering::Relaxed) {
+                    return Some(tr("close the map first (/map), then switch the view").into());
+                }
+                view3d::VIEW3D.store(v == "3d", Ordering::Relaxed);
+                save_settings_of(&st_loaded());
+                format!("{}: {v}", tr("Altify M.A.P view"))
+            }
+            _ => format!("{}: {} (/map view 3d|flat)", tr("Altify M.A.P view"), if view3d::VIEW3D.load(Ordering::Relaxed) { "3d" } else { "flat" }),
+        },
+        "help" | "?" => CHAT_USAGE.into(),
+        _ => return None,
+    })
+}
+
+fn st_loaded() -> std::sync::MutexGuard<'static, St> {
+    let mut s = st();
+    load_saved(&mut s);
+    s
+}
+
+/// `<what> [vehicle|car|sky|inside]`: the words and the teleport kind (0 on foot, 1 in your vehicle,
+/// 2 300 m up, 3 inside an interior).
+fn split_how(arg: &str) -> (String, u8) {
+    let (head, last) = arg.rsplit_once(char::is_whitespace).map_or((arg, ""), |(h, l)| (h.trim(), l));
+    match last.to_ascii_lowercase().as_str() {
+        "vehicle" | "car" | "v" => (head.into(), 1),
+        "sky" | "h" => (head.into(), 2),
+        "inside" | "i" => (head.into(), 3),
+        _ => (arg.trim().into(), 0),
+    }
+}
+
+/// The pin a typed id or name means: an exact id first, then the best search hit.
+fn resolve(d: &Data, s: &St, q: &str) -> Result<usize, String> {
+    let q = q.trim().trim_matches('"');
+    if let Some(i) = d.locs.iter().position(|l| !l.id.is_empty() && l.id.eq_ignore_ascii_case(q)) {
+        return Ok(i);
+    }
+    let hits = ranked(d, s, q);
+    hits.first().copied().ok_or_else(|| format!("{} \"{q}\" (/map find)", tr("no pin matches")))
+}
+
+/// `search` for a query typed in chat.
+fn ranked(d: &Data, s: &St, q: &str) -> Vec<usize> {
+    let mut hits: Vec<(u8, &str, usize)> = (0..d.locs.len() + s.pins.len())
+        .filter_map(|i| {
+            let (c, n, _) = pin_ref(d, s, i)?;
+            let cmd = d.locs.get(i).map_or("", |l| l.cmd.as_str());
+            rank(q, n, c, cmd).map(|r| (r, n, i))
+        })
+        .collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().take(MAX_HITS).map(|h| h.2).collect()
+}
+
+/// One pin as a chat line: id (or "pin"), name, layer, distance from `at` and what X would run.
+fn pin_line(d: &Data, s: &St, i: usize, at: Option<[f32; 3]>) -> String {
+    let Some((cat, name, p)) = pin(d, s, i) else { return String::new() };
+    let l = d.locs.get(i);
+    let id = l.map_or("", |l| l.id.as_str());
+    let mut t = if id.is_empty() { format!("{name} ({cat})") } else { format!("[{id}] {name} ({cat})") };
+    if let Some(a) = at {
+        let (deg, dir) = bearing(a, p);
+        t += &format!(", {} {dir} {deg:.0}", metres(dist2(p, [a[0], a[1]]).sqrt()));
+    } else {
+        t += &format!(" at {:.0}, {:.0}", p[0], p[1]);
+    }
+    if let Some(c) = l.map(|l| l.cmd.as_str()).filter(|c| !c.is_empty()) {
+        t += &format!(" ; {c}");
+    }
+    t
+}
+
+/// How many hits `/map find` lists.
+const FIND_SHOWN: usize = 8;
+
+fn find_text(d: &Data, s: &St, q: &str) -> String {
+    let hits = ranked(d, s, q);
+    if hits.is_empty() {
+        return format!("{} \"{q}\"", tr("no pin matches"));
+    }
+    let at = s.player.map(|p| p.0);
+    let mut out = vec![format!("{} {}:", hits.len(), tr("pins match"))];
+    out.extend(hits.iter().take(FIND_SHOWN).map(|&i| pin_line(d, s, i, at)));
+    if hits.len() > FIND_SHOWN {
+        out.push(format!("... {} {}", hits.len() - FIND_SHOWN, tr("more")));
+    }
+    out.join("\n")
+}
+
+fn layers_text(d: &Data, s: &St) -> String {
+    let rows = layer_rows(d, s);
+    let mut out = vec![format!("{} {}, {} {}:", d.locs.len() + s.pins.len(), tr("pins"), rows.len().saturating_sub(1), tr("layers"))];
+    for (c, n, done) in rows.iter().skip(1) {
+        let (name, on) = if c == GROUP { (tr("Altify markers (all hidden layers)").to_string(), d.hidden_cats.iter().any(|h| visible_cat(s, h))) } else { (c.clone(), visible_cat(s, c)) };
+        let mark = if d.hidden_cats.contains(c) { " *" } else { "" };
+        let done = if *done > 0 { format!(", {done} {}", tr("done")) } else { String::new() };
+        out.push(format!("{name}{mark}: {n}{done}, {}", if on { tr("on") } else { tr("off") }));
+    }
+    out.join("\n")
+}
+
+/// A typed layer: exact (any case), then a prefix, among the categories and "my pins".
+fn match_layer(d: &Data, q: &str) -> Option<String> {
+    let q = q.trim().to_lowercase();
+    let all: Vec<&str> = d.cats.iter().map(String::as_str).chain([MY_PINS]).collect();
+    all.iter().find(|c| c.to_lowercase() == q).or_else(|| all.iter().find(|c| c.to_lowercase().starts_with(&q))).map(|c| c.to_string())
+}
+
+fn layer_switch(d: &Data, s: &mut St, arg: &str) -> String {
+    let (name, onoff) = arg.rsplit_once(char::is_whitespace).map_or((arg, ""), |(n, o)| (n.trim(), o));
+    let on = match onoff.to_ascii_lowercase().as_str() {
+        "on" | "show" => true,
+        "off" | "hide" => false,
+        _ => return "usage: /map layer <name> on|off (/map layers)".into(),
+    };
+    let Some(c) = match_layer(d, name) else { return format!("{} \"{name}\" (/map layers)", tr("no layer named")) };
+    if on {
+        s.hidden.remove(&c);
+    } else {
+        s.hidden.insert(c.clone());
+    }
+    MARKS.fetch_add(1, Ordering::Relaxed);
+    save_settings_of(s);
+    bump();
+    format!("{c}: {}", if on { tr("on") } else { tr("off") })
+}
+
+/// Worker: the queued chat requests, each answered in the chat and the log.
+fn chat_requests(g: &Game) {
+    let reqs: Vec<Req> = std::mem::take(&mut *REQS.lock().unwrap_or_else(|p| p.into_inner()));
+    if reqs.is_empty() {
+        return;
+    }
+    let d = data();
+    let me = crate::ws_api::host().and_then(|h| h.player()).filter(|m| m.ped != 0 && m.pos.iter().all(|v| v.is_finite())).map(|m| m.pos);
+    for r in reqs {
+        let (what, out) = match r {
+            Req::Nearest(q) => {
+                let out = {
+                    let mut s = st_loaded();
+                    match (match_layer(&d, &q), me) {
+                        (None, _) => format!("{} \"{q}\" (/map layers)", tr("no layer named")),
+                        (Some(_), None) => tr("your position is not known yet").into(),
+                        (Some(c), Some(at)) => match nearest_of(&d, &s, &c, [at[0], at[1]], None) {
+                            Some(i) => {
+                                s.sel = Some(i);
+                                s.last_cat = Some(c.clone());
+                                format!("{} {c}: {}", tr("nearest"), pin_line(&d, &s, i, Some(at)))
+                            }
+                            None => format!("{c}: {}", tr("nothing in this layer")),
+                        },
+                    }
+                };
+                (format!("nearest {q}"), out)
+            }
+            Req::Go(q, how) => {
+                let job = {
+                    let s = st_loaded();
+                    resolve(&d, &s, &q).and_then(|i| {
+                        let (_, name, p) = pin(&d, &s, i).ok_or_else(|| tr("no such pin").to_string())?;
+                        tp_job(d.locs.get(i), p, &name, how)
+                    })
+                };
+                (format!("go {q} ({})", ["on foot", "vehicle", "sky", "inside"][how.min(3) as usize]), match job {
+                    Ok(j) => run_job(g, j),
+                    Err(e) => e,
+                })
+            }
+            Req::Run(q) => {
+                let job = {
+                    let s = st_loaded();
+                    resolve(&d, &s, &q).and_then(|i| match d.locs.get(i).map(|l| l.cmd.clone()).filter(|c| !c.is_empty()) {
+                        Some(c) => Ok(Job::Run(c)),
+                        None => Err(format!("{}: {}", pin(&d, &s, i).map_or(String::new(), |p| p.1), tr("no trainer command for this pin"))),
+                    })
+                };
+                (format!("run {q}"), match job {
+                    Ok(j) => run_job(g, j),
+                    Err(e) => e,
+                })
+            }
+        };
+        crate::log!("altmap: chat {what}: {out}");
+        if let Some(h) = crate::ws_api::host() {
+            h.say(&out);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // worker tick: keys, actions, the player marker
 
 pub fn tick(g: &Game) {
+    chat_requests(g);
     let keys: Vec<(u16, bool)> = KEYS.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
     if !OPEN.load(Ordering::Relaxed) && keys.is_empty() {
         return;
@@ -2577,6 +2821,35 @@ mod tests {
         let mut fresh = st_empty();
         key(&d, &mut fresh, 0x4e, false);
         assert!(fresh.sel.is_none() && fresh.toast.is_some(), "N with nothing to go on says so");
+    }
+
+    #[test]
+    fn chat_verbs_find_resolve_and_switch_layers() {
+        let d = data_of(parse_locations(r#"{"locations": [
+            {"id": "a1", "cat": "event starts", "name": "Car crash: start 1", "x": 100, "y": 100, "z": 3, "hidden": true, "cmd": "/event start carcrash"},
+            {"id": "a2", "cat": "interiors", "name": "Strip club", "x": 200, "y": 300, "z": 9, "hidden": true, "interior": true, "floor": 6.5, "entry": [210, 290, 4]},
+            {"id": "b1", "cat": "shops", "name": "Gun shop", "x": -50, "y": 0, "z": 1}
+        ]}"#), None);
+        let mut s = st_empty();
+        assert_eq!(resolve(&d, &s, "A2"), Ok(1), "an id, any case");
+        assert_eq!(resolve(&d, &s, "strip"), Ok(1));
+        assert_eq!(resolve(&d, &s, "gun shp"), Ok(2), "a near miss");
+        assert!(resolve(&d, &s, "zzzz").is_err());
+        let f = find_text(&d, &s, "car");
+        assert!(f.starts_with("1 pins match") && f.contains("[a1] Car crash: start 1 (event starts)") && f.contains("; /event start carcrash"), "{f}");
+        assert_eq!(split_how("strip club inside"), ("strip club".into(), 3));
+        assert_eq!(split_how("a1 vehicle"), ("a1".into(), 1));
+        assert_eq!(split_how("gun shop"), ("gun shop".into(), 0));
+        assert_eq!(match_layer(&d, "Shop"), Some("shops".into()));
+        assert_eq!(match_layer(&d, "my"), Some(MY_PINS.into()));
+        assert!(layer_switch(&d, &mut s, "shops off").ends_with("off") && s.hidden.contains("shops"));
+        assert!(layers_text(&d, &s).contains("shops: 1, off"));
+        assert!(layer_switch(&d, &mut s, "shops on").ends_with("on") && !s.hidden.contains("shops"));
+        assert!(layer_switch(&d, &mut s, "nope off").contains("no layer named"));
+        assert!(layer_switch(&d, &mut s, "shops").starts_with("usage"));
+        // verbs that are not these leave /map to open or close
+        assert!(chat_verb("").is_none() && chat_verb("reload").is_none());
+        assert!(chat_verb("find").is_some_and(|t| t.starts_with("usage")));
     }
 
     #[test]
